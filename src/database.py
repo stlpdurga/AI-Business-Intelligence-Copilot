@@ -29,9 +29,9 @@ ALLOWED_TABLES = ("orders", "uploaded_orders")
 DATASET_REGISTRY = "__bi_datasets"
 _DYNAMIC_TABLE = re.compile(r"^dataset_[0-9a-f]{16}$")
 SAFE_FUNCTIONS = {
-    "abs", "avg", "cast", "coalesce", "count", "date", "datetime", "ifnull",
-    "julianday", "length", "lower", "max", "min", "nullif", "round", "strftime",
-    "substr", "sum", "total", "trim", "upper",
+    "abs", "avg", "cast", "coalesce", "count", "date", "datetime", "glob", "ifnull",
+    "julianday", "length", "lower", "max", "min", "nullif", "replace", "round", "strftime",
+    "substr", "substring", "sum", "total", "trim", "upper",
 }
 
 

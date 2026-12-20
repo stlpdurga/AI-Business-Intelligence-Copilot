@@ -5,7 +5,6 @@ from itertools import product
 
 import pandas as pd
 
-from src.analysis_engine import analyze_dataset_question
 from src.dataset_profiler import build_dataset_profile, infer_dataset_types, is_sensitive_column
 from src.llm_service import LLMServiceError, generate_query_plan
 from src.sql_validator import SQLValidationError, validate_sql
@@ -133,9 +132,10 @@ def _question_candidates(frame: pd.DataFrame, mode: str) -> list[str]:
 
 
 def _categorical_values(frame: pd.DataFrame) -> dict[str, tuple[str, ...]]:
-    profile = build_dataset_profile(frame)
     values = {}
-    for column, entries in profile["category_frequencies"].items():
+    for column in frame.columns:
+        if is_sensitive_column(str(column)):
+            continue
         distinct = frame[column].dropna().astype(str).drop_duplicates()
         if 1 < len(distinct) <= 12 and all(len(value) <= 80 for value in distinct):
             values[column] = tuple(distinct.tolist())
@@ -144,17 +144,11 @@ def _categorical_values(frame: pd.DataFrame) -> dict[str, tuple[str, ...]]:
 
 def _is_answerable(
     question: str,
-    frame: pd.DataFrame,
     table_name: str,
     schema: dict[str, str],
-    mode: str,
     category_values: dict[str, tuple[str, ...]],
 ) -> bool:
     try:
-        if mode == "ai":
-            analysis = analyze_dataset_question(question, frame)
-            return analysis.clarification is None
-
         plan = generate_query_plan(
             question,
             table_name,
@@ -194,10 +188,8 @@ def generate_suggested_questions(
         seen.add(normalized)
         if not _is_answerable(
             question,
-            data,
             table_name,
             active_schema,
-            mode,
             category_values,
         ):
             continue

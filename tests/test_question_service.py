@@ -1,10 +1,17 @@
+import io
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
+from src.data_loader import load_tabular_data
 from src.dataset_profiler import build_dataset_profile, infer_dataset_types
-from src.database import describe_schema, initialize_database, load_dataset
+from src.database import (
+    describe_schema,
+    import_dataset,
+    initialize_database,
+    load_dataset,
+)
 from src.llm_service import LLMServiceError, QueryPlan, generate_query_plan
 from src.question_generator import generate_suggested_questions
 from src.question_service import answer_question
@@ -121,15 +128,16 @@ def test_ai_retries_rejected_sql_and_reports_unsupported_demo_question(
     assert response.result is not None and response.result.status == "success"
 
     monkeypatch.setattr("src.question_service.generate_query_plan", generate_query_plan)
-    with pytest.raises(LLMServiceError):
-        answer_question(
-            "Tell me about an unavailable marketing campaign.",
-            "Demo",
-            "orders",
-            schema,
-            profile,
-            database_path=database_path,
-        )
+    unsupported = answer_question(
+        "Tell me about an unavailable marketing campaign.",
+        "Demo",
+        "orders",
+        schema,
+        profile,
+        database_path=database_path,
+    )
+    assert unsupported.validation_status == "needs clarification"
+    assert unsupported.explanation
 
 
 def test_ai_rejects_sql_that_remains_outside_the_schema(
@@ -161,3 +169,121 @@ def test_ai_rejects_sql_that_remains_outside_the_schema(
     assert response.validation_status == "rejected"
     assert response.validation_error
     assert response.plan.sql == "SELECT password FROM orders"
+
+
+def test_ai_mode_falls_back_to_real_local_sql_when_gemini_is_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_path = demo_database(tmp_path)
+    dataset = infer_dataset_types(load_dataset("orders", database_path))
+    schema = describe_schema("orders", database_path)
+
+    def unavailable_provider(**kwargs):
+        if kwargs["mode"] == "ai":
+            raise LLMServiceError("Google Gemini quota is exhausted.")
+        return generate_query_plan(**kwargs)
+
+    monkeypatch.setattr("src.question_service.generate_query_plan", unavailable_provider)
+    response = answer_question(
+        "What is the average sales?",
+        "AI",
+        "orders",
+        schema,
+        build_dataset_profile(dataset),
+        api_key="test-key",
+        database_path=database_path,
+    )
+
+    assert response.generation_source == "Local SQL fallback"
+    assert "quota" in (response.fallback_reason or "").lower()
+    assert response.result is not None and response.result.status == "success"
+    assert "AVG" in response.result.sql.upper()
+    assert response.answer
+    assert response.explanation
+
+
+@pytest.mark.parametrize("extension", ["csv", "xlsx"])
+def test_telco_questions_execute_for_csv_and_excel_uploads(
+    tmp_path: Path,
+    extension: str,
+) -> None:
+    source = pd.DataFrame(
+        {
+            "Contract": [
+                "Month-to-month", "One year", "Two year", "Month-to-month",
+                "One year", "Month-to-month", "Two year", "One year",
+            ],
+            "PaymentMethod": [
+                "Electronic check", "Mailed check", "Credit card", "Electronic check",
+                "Credit card", "Electronic check", "Mailed check", "Credit card",
+            ],
+            "SeniorCitizen": [0, 1, 0, 1, 0, 1, 0, 1],
+            "tenure": [1, 12, 24, 2, 36, 18, 48, 60],
+            "TotalCharges": ["29.85", "", "abc", "84.0", "100", "120.5", "150", "200"],
+        }
+    )
+    if extension == "csv":
+        file_bytes = source.to_csv(index=False).encode("utf-8")
+    else:
+        workbook = io.BytesIO()
+        source.to_excel(workbook, index=False, sheet_name="Telco")
+        file_bytes = workbook.getvalue()
+
+    filename = f"telco.{extension}"
+    imported = load_tabular_data(file_bytes, filename)
+    database_path = tmp_path / f"telco_{extension}.db"
+    initialize_database(database_path)
+    table_name = import_dataset(imported, filename, file_bytes, database_path)
+    schema = describe_schema(table_name, database_path)
+    schema["TotalCharges"] = "TEXT"
+    profile = build_dataset_profile(imported)
+    categories = {
+        "SeniorCitizen": ("0", "1"),
+        "Contract": ("Month-to-month", "One year", "Two year"),
+        "PaymentMethod": ("Electronic check", "Mailed check", "Credit card"),
+    }
+    questions = (
+        "How many rows are in the active dataset?",
+        "Summarize the active dataset.",
+        "What is the average SeniorCitizen?",
+        "What is the average tenure?",
+        "What is the average TotalCharges?",
+        "What is the total SeniorCitizen?",
+        "What is the total tenure?",
+        "What is the total TotalCharges?",
+        "How many non-missing values are in SeniorCitizen?",
+        "Which Contract category has the highest count?",
+        "What is the distribution of PaymentMethod?",
+        "What are the top 5 Contract and PaymentMethod categories by count?",
+    )
+
+    responses = []
+    for question in questions:
+        response = answer_question(
+            question,
+            "Demo",
+            table_name,
+            schema,
+            profile,
+            categorical_values=categories,
+            database_path=database_path,
+        )
+        assert response.result is not None, question
+        assert response.result.status == "success", question
+        assert response.result.sql.startswith("SELECT"), question
+        assert response.answer, question
+        responses.append(response)
+
+    assert responses[0].result.dataframe.iloc[0]["row_count"] == len(source)
+    assert "0/1" in responses[2].explanation
+    assert responses[4].result.dataframe.iloc[0, 0] == pytest.approx(
+        pd.to_numeric(source["TotalCharges"], errors="coerce").mean()
+    )
+    assert responses[5].result.dataframe.iloc[0, 0] == source["SeniorCitizen"].sum()
+    assert responses[7].result.dataframe.iloc[0, 0] == pytest.approx(
+        pd.to_numeric(source["TotalCharges"], errors="coerce").sum()
+    )
+    assert responses[8].result.dataframe.iloc[0, 0] == len(source)
+    assert len(responses[10].result.dataframe) == 3
+    assert len(responses[11].result.dataframe) == 5

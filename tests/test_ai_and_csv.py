@@ -4,7 +4,13 @@ import json
 import pandas as pd
 import pytest
 
-from config import GEMINI_MODEL, BASE_DIR, get_google_api_key, get_google_api_key_source
+from config import (
+    BASE_DIR,
+    GEMINI_MODEL,
+    GEMINI_TIMEOUT_SECONDS,
+    get_google_api_key,
+    get_google_api_key_source,
+)
 from src.data_loader import (
     ORDERS_COLUMNS,
     generate_sample_data,
@@ -39,10 +45,10 @@ def _assert_gemini_client_settings(kwargs):
     assert kwargs["api_key"] == TEST_API_KEY
     assert kwargs["vertexai"] is False
     options = kwargs["http_options"]
-    assert options.timeout == 30_000
+    assert options.timeout == int(GEMINI_TIMEOUT_SECONDS * 1_000)
     retries = options.retry_options
-    assert retries.attempts == 3
-    assert retries.http_status_codes == [408, 429, 500, 502, 503, 504]
+    assert retries.attempts == 2
+    assert retries.http_status_codes == [408, 500, 502, 503, 504]
 
 
 def test_google_key_is_trimmed_and_unquoted_from_environment(monkeypatch):
@@ -176,10 +182,15 @@ def test_demo_handles_telco_questions_from_the_active_schema():
     assert "'no'" in churn_rate.sql
     assert "ORDER BY churn_rate_percent DESC LIMIT 1" in highest_contract.sql
     assert '"Contract Type"' in highest_contract.sql
-    assert 'AVG(CAST("Monthly Charges" AS REAL))' in average_charges.sql
+    assert "AVG(CASE WHEN" in average_charges.sql
+    assert 'CAST("Monthly Charges" AS TEXT)' in average_charges.sql
 
 
-def test_suggestions_are_dataset_specific_and_supported_in_both_modes():
+def test_suggestions_are_dataset_specific_and_supported_in_both_modes(tmp_path):
+    from src.database import import_dataset, initialize_database
+    from src.dataset_profiler import build_dataset_profile
+    from src.question_service import answer_question
+
     frame = pd.DataFrame(
         {
             "Sales Amount ($)": [100, 200, 125, 300, 450, 90],
@@ -191,19 +202,29 @@ def test_suggestions_are_dataset_specific_and_supported_in_both_modes():
         }
     )
     schema = {"Sales Amount ($)": "REAL", "Profit": "REAL", "Sales Region?": "TEXT", "Order Date": "DATE"}
+    database_path = tmp_path / "suggested-sales.db"
+    initialize_database(database_path)
+    table_name = import_dataset(frame, "suggested-sales.csv", b"suggested-sales", database_path)
+    profile = build_dataset_profile(frame)
 
     for mode in ("ai", "demo"):
-        suggestions = generate_suggested_questions(frame, mode, "sales_data", schema)
+        suggestions = generate_suggested_questions(frame, mode, table_name, schema)
         assert len(suggestions.questions) >= 10, suggestions.limitation
         assert any("Sales Amount" in question for question in suggestions.questions)
         assert any("Sales Region" in question for question in suggestions.questions)
         assert any("Order Date" in question for question in suggestions.questions)
-        if mode == "ai":
-            from src.analysis_engine import analyze_dataset_question
-
-            for question in suggestions.questions:
-                analysis = analyze_dataset_question(question, frame)
-                assert analysis.clarification is None, question
+        for question in suggestions.questions:
+            response = answer_question(
+                question,
+                "AI" if mode == "ai" else "Demo",
+                table_name,
+                schema,
+                profile,
+                database_path=database_path,
+            )
+            assert response.result is not None, question
+            assert response.result.status == "success", question
+            assert response.answer
 
 
 def test_suggestions_refresh_for_new_dataset_and_report_real_limitations():

@@ -8,10 +8,10 @@ from config import MAX_RESULT_ROWS
 from src.database import ORDERS_SCHEMA, describe_schema
 
 SAFE_FUNCTIONS = {
-    "abs", "avg", "cast", "case", "coalesce", "count", "date", "datetime", "if", "ifnull",
-    "julianday", "length", "lower", "max", "min", "nullif", "round", "strftime",
+    "abs", "avg", "cast", "case", "coalesce", "count", "date", "datetime", "glob", "if", "ifnull",
+    "julianday", "length", "lower", "max", "min", "nullif", "replace", "round", "strftime",
     "time_to_str", "ts_or_ds_to_timestamp",
-    "substr", "sum", "total", "trim", "upper",
+    "substr", "substring", "sum", "total", "trim", "upper",
 }
 MAX_AST_NODES = 200
 MAX_SQL_CHARS = 10_000

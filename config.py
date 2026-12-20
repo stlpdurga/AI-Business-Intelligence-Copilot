@@ -16,6 +16,9 @@ MAX_RESULT_ROWS = int(os.getenv("BI_MAX_RESULT_ROWS", "1000"))
 if not 1 <= MAX_RESULT_ROWS <= 10_000:
     raise ValueError("BI_MAX_RESULT_ROWS must be between 1 and 10000.")
 QUERY_TIMEOUT_SECONDS = 2.0
+GEMINI_TIMEOUT_SECONDS = float(os.getenv("BI_GEMINI_TIMEOUT_SECONDS", "30"))
+if not 1 <= GEMINI_TIMEOUT_SECONDS <= 120:
+    raise ValueError("BI_GEMINI_TIMEOUT_SECONDS must be between 1 and 120.")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash").strip() or "gemini-3.6-flash"
 _GOOGLE_API_KEY_PLACEHOLDERS = {
     "your-google-api-key",

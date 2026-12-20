@@ -6,11 +6,12 @@ BizInsight is a local Streamlit application for exploring CSV and Excel datasets
 
 ## Business problem
 
-Business users often need simple answers from tabular data but do not know SQL. AI Mode uses Google Gemini to generate schema-bound SQL, validates and executes it through the read-only SQLite workflow, and explains the verified results. Demo Mode uses deterministic local SQL rules and requires no API key.
+Business users often need simple answers from tabular data but do not know SQL. AI Mode uses Google Gemini to generate schema-bound SQL when available, validates and executes it through the read-only SQLite workflow, and explains verified results. If Gemini is unavailable or its query cannot be safely executed, BizInsight tries its local SQL rules against the same schema. Demo Mode uses those deterministic rules directly and requires no API key.
 
 ## Features
 
 - A deterministic rule-based demo mode that works without an API key and is explicitly labelled as demo mode.
+- A local SQL fallback in AI Mode for provider failures, missing or rejected credentials, malformed responses, unsafe generated SQL, or query execution failures. The fallback runs only supported schema-derived queries and asks for clarification rather than inventing a metric.
 - Dataset-aware AI analysis using the official `google-genai` SDK: Gemini generates SQL against the active schema, BizInsight validates and executes it locally, and Gemini receives a bounded profile and verified query results for a concise explanation.
 - Bounded retries with exponential backoff and jitter for transient Gemini errors; invalid credentials and permanent request errors are not retried.
 - SQLGlot parsing, one-query policy, table/column restrictions, blocked unsafe functions, query complexity bounds, and a maximum result size.
@@ -18,7 +19,7 @@ Business users often need simple answers from tabular data but do not know SQL. 
 - A reproducible 600-row synthetic dataset, dataset-appropriate profiling, grounded summaries, and suitable Plotly charts.
 - CSV, XLSX, and XLS import with file-size, row-count, readability, and usable-table checks. Duplicate/blank headers are normalized, missing values are retained, and each upload is isolated in its own SQLite table.
 - Dataset-specific profile, preview, missing-value and duplicate-row statistics, descriptive numeric statistics, and generated suggested questions.
-- Generates up to 20 relevant suggested questions from the active dataset's inferred types, columns, and observed categorical values. Each suggestion is checked against the selected AI or Demo analysis path before it is shown; the list refreshes when the active dataset or mode changes.
+- Generates up to 20 relevant suggested questions from the active dataset's inferred types, columns, and observed categorical values. Every suggestion is checked against local SQL rules and schema validation before display, so questions shown in AI Mode remain answerable if Gemini is unavailable; the list refreshes when the active dataset or mode changes.
 - Schema-driven charts include date trends, category counts, numeric distributions, numeric relationships, and correlations where the data supports them.
 - AI Mode and Demo Mode both show dataset-specific questions; clicking a suggestion submits it through that mode's query workflow.
 - Pytest coverage for data setup, SQL restrictions, read-only execution, question execution, demo/AI response parsing, file validation, and summaries.
@@ -134,7 +135,7 @@ Copy-Item .\.env.example .\.env
 
 Edit `.env` locally and set `GOOGLE_API_KEY` to your Google AI Studio API key. Never paste it into chat or commit it.
 
-The app loads `.env` from the project root with `python-dotenv`; a process-level `GOOGLE_API_KEY` takes precedence, and Streamlit secrets are a fallback. The sidebar identifies the key source without displaying the credential. `GEMINI_MODEL` is the initial configured model; it is not assumed to be available. Use **Discover available Gemini text models** to query `client.models.list()` and show only returned identifiers advertising `generateContent` that are not image-, audio-, embedding-, or other non-text-specific models. The selector retains the exact identifier returned by Google. **Test Google Gemini connection** performs a real text-generation request using the selected model and reports success only if Gemini returns text. It distinguishes invalid credentials, unavailable models, quota/rate limits, and network failures without displaying provider response details or the key. Restart Streamlit after changing `.env` or process environment variables. Keep `.env` out of source control; `.gitignore` excludes it. `.env.example` contains placeholders only.
+The app loads `.env` from the project root with `python-dotenv`; a process-level `GOOGLE_API_KEY` takes precedence, and Streamlit secrets are a fallback. The sidebar identifies the key source without displaying the credential. `GEMINI_MODEL` is the initial configured model; it is not assumed to be available. `BI_GEMINI_TIMEOUT_SECONDS` optionally sets the Gemini request timeout (1-120 seconds; default 30). Automatic SDK retries are limited to transient timeout/server errors; authentication, model, quota, and rate-limit failures are not repeatedly retried. Use **Discover available Gemini text models** to query `client.models.list()` and show only returned identifiers advertising `generateContent` that are not image-, audio-, embedding-, or other non-text-specific models. The selector retains the exact identifier returned by Google. **Test Google Gemini connection** performs a real text-generation request using the selected model and reports success only if Gemini returns text. It distinguishes invalid credentials, unavailable models, quota/rate limits, and network failures without displaying provider response details or the key. Restart Streamlit after changing `.env` or process environment variables. Keep `.env` out of source control; `.gitignore` excludes it. `.env.example` contains placeholders only.
 
 The dashboard theme uses the reference palette (`#91B6F8`, `#B0D0F8`, `#C5E1FA`, `#B59BE4`, `#A386D9`, `#9270D2`), with white card surfaces and dark navy text.
 
@@ -159,7 +160,7 @@ AI Mode asks Gemini to generate one read-only SQL query using the active table s
 - Which category has the lowest profit margin?
 - Show the ten highest-value orders.
 
-Demo Mode is rule-based and intentionally limited to supported patterns. Suggested questions are derived from the active dataset's columns, data types, and observed category values, then filtered through the mode's supported analysis or SQL validation path. AI Mode uses the active schema to generate SQL and asks for clarification when the requested columns or intent cannot be inferred safely. If a dataset cannot support ten distinct meaningful analyses, BizInsight states that limitation instead of padding the list with unsupported questions.
+Demo Mode is rule-based and intentionally limited to supported patterns. Suggested questions are derived from the active dataset's columns, data types, and observed category values, then filtered through the local SQL generator and SQL validator before display. AI Mode tries Gemini first and falls back to those same local rules; both modes execute the actual read-only query and show the SQL, execution status, result, and explanation. Numeric SQL conversion ignores blank or malformed values rather than treating them as zero. Unsupported or ambiguous questions receive a clarification instead of an invented answer. If a dataset cannot support ten distinct meaningful analyses, BizInsight states that limitation instead of padding the list with unsupported questions.
 
 ## Supported datasets
 

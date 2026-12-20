@@ -515,7 +515,10 @@ if submitted:
                     profile=profile,
                     api_key=api_key,
                     model=selected_model,
-                    categorical_values=_categorical_values(data, categorical_columns),
+                    categorical_values=_categorical_values(
+                        data,
+                        [str(column) for column in data.columns],
+                    ),
                 )
             st.session_state["last_query"] = {
                 "dataset": dataset_name,
@@ -526,6 +529,9 @@ if submitted:
                 "validation_error": answer.validation_error,
                 "result": answer.result,
                 "answer": answer.answer,
+                "explanation": answer.explanation,
+                "generation_source": answer.generation_source,
+                "fallback_reason": answer.fallback_reason,
                 "analysis_warning": answer.explanation_warning,
             }
         except (LLMServiceError, SQLValidationError, OSError, sqlite3.Error, ValueError) as exc:
@@ -543,36 +549,51 @@ if last_query and last_query.get("dataset") == dataset_name:
     result = last_query["result"]
     st.divider()
     st.subheader("Answer")
-    st.caption(f"Generation mode: {plan.mode.upper()} · Dataset: {dataset_display_name(dataset_name)}")
+    st.caption(
+        f"SQL generation: {last_query['generation_source']} · "
+        f"Dataset: {dataset_display_name(dataset_name)}"
+    )
+    st.markdown("**User question**")
+    st.write(last_query["question"])
     if plan.clarification:
         st.info(plan.clarification)
-    if last_query.get("answer"):
-        st.write(last_query["answer"])
-    elif plan.explanation and not plan.clarification:
-        st.write(plan.explanation)
+    if last_query.get("fallback_reason"):
+        st.caption(
+            "Gemini was not used for this answer because: "
+            f"{last_query['fallback_reason']}"
+        )
+    if last_query.get("sql"):
+        st.markdown("**Generated SQL query**")
+        st.code(last_query["sql"], language="sql")
+    else:
+        st.markdown("**Generated SQL query**")
+        st.info("No SQL was generated because this question needs clarification.")
     if last_query.get("analysis_warning"):
         st.warning(
             f"The verified SQL result is still available, but Gemini could not provide an explanation: "
             f"{last_query['analysis_warning']}"
         )
     if last_query["validation_status"] == "passed":
-        st.success("SQL validation passed: one read-only query restricted to the active dataset.")
+        st.success("Query execution status: SQL validated and executed successfully.")
     elif last_query["validation_status"] == "rejected":
         st.error(f"SQL validation rejected the query: {last_query['validation_error']}")
-    elif last_query["validation_status"] == "needs clarification" and not plan.clarification:
-        st.error("No answer could be generated from the selected dataset schema.")
-    if last_query["sql"]:
-        with st.expander("Generated SQL"):
-            st.code(last_query["sql"], language="sql")
+    elif last_query["validation_status"] == "execution failed":
+        st.error(f"Query execution status: failed. {last_query['validation_error'] or ''}")
+    elif last_query["validation_status"] == "needs clarification":
+        st.info("Query execution status: not run; clarification is required.")
     if result is not None:
         if result.status == "success":
-            st.success(f"Query executed successfully in {result.duration_seconds:.3f}s.")
+            st.caption(f"Completed in {result.duration_seconds:.3f}s.")
             st.markdown("**Observed result**")
-            st.write(summarize_results(result.dataframe))
+            show_dataframe(result.dataframe, width="stretch", hide_index=True)
+            st.markdown("**Natural-language answer**")
+            st.write(last_query["answer"] or summarize_results(result.dataframe))
+            if last_query.get("explanation"):
+                st.markdown("**Explanation**")
+                st.write(last_query["explanation"])
             if result.dataframe.empty:
                 st.info("The approved query returned no rows.")
             else:
-                show_dataframe(result.dataframe, width="stretch", hide_index=True)
                 try:
                     chart = build_chart(result.dataframe, last_query["question"], plan.visualization)
                 except (KeyError, TypeError, ValueError):
