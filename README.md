@@ -2,26 +2,26 @@
 
 **Ask questions. Get data-driven answers.**
 
-BizInsight is a local Streamlit application for exploring varied CSV and Excel datasets with Pandas profiling, local calculations, plain-English questions, and schema-driven charts. It includes a synthetic orders dataset and does not require business-specific columns.
+BizInsight is a local Streamlit application for exploring CSV and Excel datasets with profiling, plain-English questions, safe SQL execution, and schema-driven charts. It includes a synthetic orders dataset and does not require business-specific columns.
 
 ## Business problem
 
-Business users often need simple answers from tabular data but do not know SQL. AI Mode calculates supported analyses locally with Pandas and uses Google Gemini only to explain verified results. Demo Mode retains the existing rule-based, validated read-only SQL workflow.
+Business users often need simple answers from tabular data but do not know SQL. AI Mode uses Google Gemini to generate schema-bound SQL, validates and executes it through the read-only SQLite workflow, and explains the verified results. Demo Mode uses deterministic local SQL rules and requires no API key.
 
 ## Features
 
 - A deterministic rule-based demo mode that works without an API key and is explicitly labelled as demo mode.
-- Dataset-aware AI analysis using the official `google-genai` SDK: supported calculations are performed locally, then Gemini receives a bounded profile and verified aggregate results for a concise explanation.
+- Dataset-aware AI analysis using the official `google-genai` SDK: Gemini generates SQL against the active schema, BizInsight validates and executes it locally, and Gemini receives a bounded profile and verified query results for a concise explanation.
 - Bounded retries with exponential backoff and jitter for transient Gemini errors; invalid credentials and permanent request errors are not retried.
 - SQLGlot parsing, one-query policy, table/column restrictions, blocked unsafe functions, query complexity bounds, and a maximum result size.
 - SQLite read-only connections, an authorizer, and a query execution time budget.
 - A reproducible 600-row synthetic dataset, dataset-appropriate profiling, grounded summaries, and suitable Plotly charts.
 - CSV, XLSX, and XLS import with file-size, row-count, readability, and usable-table checks. Duplicate/blank headers are normalized, missing values are retained, and each upload is isolated in its own SQLite table.
-- Dataset-specific profile, preview, missing-value and duplicate-row statistics, descriptive numeric statistics, generated suggested questions, and session query history.
+- Dataset-specific profile, preview, missing-value and duplicate-row statistics, descriptive numeric statistics, and generated suggested questions.
 - Generates up to 20 relevant suggested questions from the active dataset's inferred types, columns, and observed categorical values. Each suggestion is checked against the selected AI or Demo analysis path before it is shown; the list refreshes when the active dataset or mode changes.
 - Schema-driven charts include date trends, category counts, numeric distributions, numeric relationships, and correlations where the data supports them.
-- AI Mode supports dataset summaries, missing-value reports, numeric statistics, category comparisons, monthly trends, and numeric outlier checks; ambiguous requests ask for clarification.
-- Pytest coverage for data setup, SQL restrictions, read-only execution, demo/AI response parsing, file validation, and summaries.
+- AI Mode and Demo Mode both show dataset-specific questions; clicking a suggestion submits it through that mode's query workflow.
+- Pytest coverage for data setup, SQL restrictions, read-only execution, question execution, demo/AI response parsing, file validation, and summaries.
 
 ## Architecture
 
@@ -30,14 +30,14 @@ flowchart LR
     User[Business user] --> UI[Streamlit app]
     UI --> Provider{Query mode}
     Provider -->|Demo| Rules[Deterministic query rules]
-    Provider -->|AI| Local[Validated Pandas analysis]
-    Rules --> Validator[SQLGlot validation against active schema]
+    Provider -->|AI| GeminiSQL[Gemini SQL generation]
+    GeminiSQL --> Validator[SQLGlot validation against active schema]
+    Rules --> Validator
     Validator --> Executor[Read-only SQLite executor]
-    Local --> Aggregates[Verified aggregates]
     DB[(SQLite active dataset)] --> Executor
     Executor --> ActualRows[Actual rows]
     ActualRows --> Analytics[Grounded insight + chart]
-    Aggregates --> LLM[Gemini explanation<br/>bounded profile + aggregates]
+    ActualRows --> LLM[Gemini explanation<br/>bounded verified results]
     Analytics --> UI
     LLM --> UI
 ```
@@ -57,6 +57,7 @@ src/
   analytics.py
   audit_logger.py
   chart_builder.py
+  question_service.py
   data_loader.py
   dataset_profiler.py
   analysis_engine.py
@@ -141,7 +142,7 @@ The maximum query result size defaults to 1,000 rows and can be changed with `BI
 
 The app uses Google Gemini. Configure a Google AI Studio API key; credentials for other providers will not authenticate.
 
-AI Mode does not ask Gemini to generate SQL. Pandas first performs a supported calculation against the active dataset. Gemini receives only a bounded profile and verified aggregate output; raw dataset rows are not sent. Sensitive-name columns are excluded from values and result columns before constructing that context. Use caution with sensitive or regulated datasets, since column names and non-sensitive aggregates may still be transmitted to Google.
+AI Mode asks Gemini to generate one read-only SQL query using the active table schema and a bounded set of observed category values. BizInsight validates the generated SQL, executes it against the local database, and displays the actual results. Gemini receives a bounded profile and query results for its optional explanation; the full uploaded dataset is not sent. Sensitive-name result columns are excluded where possible. Use caution with sensitive or regulated datasets, since schema, observed category labels, and bounded result data may be transmitted to Google.
 
 ## Sample questions
 
@@ -158,7 +159,7 @@ AI Mode does not ask Gemini to generate SQL. Pandas first performs a supported c
 - Which category has the lowest profit margin?
 - Show the ten highest-value orders.
 
-Demo Mode is rule-based and intentionally limited to supported patterns. Suggested questions are derived from the active dataset's columns, data types, and observed category values, then filtered through the mode's supported analysis or SQL validation path. AI Mode's calculations are performed locally and supports dataset summaries, missing-value and distinct-value analysis, numeric statistics, category comparisons, monthly trends, and outlier counts. It asks for clarification when the requested columns or intent cannot be inferred safely. If a dataset cannot support ten distinct meaningful analyses, BizInsight states that limitation instead of padding the list with unsupported questions.
+Demo Mode is rule-based and intentionally limited to supported patterns. Suggested questions are derived from the active dataset's columns, data types, and observed category values, then filtered through the mode's supported analysis or SQL validation path. AI Mode uses the active schema to generate SQL and asks for clarification when the requested columns or intent cannot be inferred safely. If a dataset cannot support ten distinct meaningful analyses, BizInsight states that limitation instead of padding the list with unsupported questions.
 
 ## Supported datasets
 
@@ -168,8 +169,7 @@ Upload CSV, XLSX, or XLS from the sidebar. Excel imports include a worksheet sel
 
 - Generated SQL is parsed, restricted to a single SELECT/UNION query, checked against the active dataset's table and columns, limited, and executed on a read-only SQLite connection with an authorizer and execution budget.
 - Mutating statements, system/other tables, recursive CTEs, and known dangerous SQLite functions are rejected.
-- Gemini does not receive dataset records, but it does receive a bounded profile and computed aggregate results for explanations. Do not upload data you are not authorized to process or share.
-- Query history exists only in the Streamlit session. Application diagnostics avoid logging result rows and credentials.
+- Gemini receives schema and bounded observed category labels for AI SQL generation. The explanation step may receive query result rows, with sensitive-name columns filtered where possible. Do not upload data you are not authorized to process or share.
 - This is a local portfolio demonstration, not a hardened multi-user or production data service. Always review generated SQL before relying on outputs.
 
 ## Screenshots
@@ -178,13 +178,12 @@ Add genuine screenshots captured from a running local instance here. Do not use 
 
 ## Limitations and next steps
 
-- AI Mode only computes its predefined, validated analytical operations; unsupported questions require clarification and are not passed to Gemini for arbitrary code or SQL execution.
+- AI Mode requires a configured Google Gemini API key to generate SQL; the generated query must pass local validation before it can execute.
 - The AI provider is optional and requires the user's own API key and network access.
 - Gemini explanations depend on the configured model, account quota, and network access. AI Mode still shows the verified local result if explanation is unavailable; the app reports a connection test as successful only after a real text-generation response.
 - Uploads are limited to 20 MB and 100,000 rows. CSV, XLSX, and XLS are implemented; other formats are not supported.
-- Query history is session-scoped and disappears when the browser session ends.
-- A production version would need authentication, privacy controls, a stronger deployment threat model, database migrations, and provider-specific monitoring.
+- A production version would need a stronger deployment threat model, persistent storage, and provider-specific monitoring.
 
 ## Manager summary
 
-This application lets a user profile a tabular dataset, ask a supported question, and inspect locally computed results with suitable charts. AI Mode shows verified Pandas calculations; Demo Mode additionally shows the validated SQL it executes. The built-in records are synthetic training data, not company results.
+This application lets a user profile a tabular dataset, ask a supported question, and inspect validated SQL, actual query results, and suitable charts. AI Mode uses Gemini for schema-aware SQL generation and grounded explanations; Demo Mode is deterministic and offline. The built-in records are synthetic training data, not company results.

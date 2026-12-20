@@ -1,7 +1,6 @@
 import logging
 import re
 import sqlite3
-import time
 
 import pandas as pd
 import streamlit as st
@@ -14,10 +13,8 @@ from config import (
     get_google_api_key_source,
 )
 from src.analytics import summarize_results
-from src.audit_logger import create_audit_record
 from src.chart_builder import build_chart, build_dashboard_charts
 from src.data_loader import excel_sheet_names, load_tabular_data
-from src.analysis_engine import analyze_dataset_question
 from src.database import (
     dataset_display_name,
     import_dataset,
@@ -27,16 +24,13 @@ from src.database import (
 )
 from src.llm_service import (
     LLMServiceError,
-    QueryPlan,
-    explain_verified_analysis,
-    generate_query_plan,
     list_gemini_text_models,
     test_gemini_connection,
 )
 from src.dataset_profiler import build_dataset_profile, infer_dataset_types
 from src.question_generator import generate_suggested_questions
-from src.query_executor import QueryResult, execute_query
-from src.sql_validator import SQLValidationError, validate_sql
+from src.question_service import answer_question
+from src.sql_validator import SQLValidationError
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -331,10 +325,15 @@ with st.sidebar:
         ("AI", "Demo"),
         index=("AI", "Demo").index(default_mode),
         horizontal=True,
-        help="Demo Mode uses local, rule-based query patterns. AI Mode calculates supported results with Pandas, then sends a compact profile and verified aggregates to Google Gemini for explanation.",
+        key="query_mode",
+        help="AI Mode generates schema-aware SQL with Gemini. Demo Mode uses deterministic local SQL patterns.",
     )
     if mode == "Demo":
         st.info("Demo Mode is rule-based; answers are limited to supported patterns.")
+
+if not datasets:
+    st.error("No usable datasets are available. Upload a CSV or Excel file to get started.")
+    st.stop()
 
 try:
     data = infer_dataset_types(load_dataset(dataset_name))
@@ -486,6 +485,7 @@ with st.sidebar:
     for index, example in enumerate(suggestions.questions):
         if st.button(example, key=f"suggested_{dataset_name}_{index}", use_container_width=True):
             st.session_state["question_input"] = example
+            st.session_state["pending_question_submission"] = True
             st.rerun()
 
 st.subheader("Ask your data")
@@ -497,166 +497,42 @@ with st.form("question_form"):
         max_chars=1_000,
     )
     submitted = st.form_submit_button(f"Ask {APP_NAME}", type="primary")
+submitted = submitted or bool(st.session_state.pop("pending_question_submission", False))
 
 if submitted:
     st.session_state.pop("last_query", None)
     st.session_state.pop("query_error", None)
     if not question.strip():
         st.session_state["query_error"] = "Enter a business question first."
-    elif mode == "AI":
-        started = time.monotonic()
+    else:
         try:
-            analysis = analyze_dataset_question(question, data)
-            if analysis.clarification:
-                plan = QueryPlan(
-                    sql="",
-                    explanation="",
-                    assumptions=(),
-                    mode="ai",
-                    clarification=analysis.clarification,
+            with st.spinner("Generating, validating, and executing a read-only SQL query..."):
+                answer = answer_question(
+                    question=question,
+                    mode=mode,
+                    table_name=dataset_name,
+                    schema=schema,
+                    profile=profile,
+                    api_key=api_key,
+                    model=selected_model,
+                    categorical_values=_categorical_values(data, categorical_columns),
                 )
-                result = None
-                validation_status = "needs clarification"
-                warning = None
-            else:
-                warning = None
-                explanation = analysis.verified_summary
-                if api_key:
-                    try:
-                        explanation = explain_verified_analysis(
-                            question=question,
-                            profile=profile,
-                            verified_summary=analysis.verified_summary,
-                            result_frame=analysis.dataframe,
-                            api_key=api_key,
-                            model=selected_model,
-                        )
-                    except LLMServiceError as exc:
-                        warning = str(exc)
-                else:
-                    warning = (
-                        "Gemini is not configured; showing the verified local calculation without "
-                        "an AI explanation."
-                    )
-                plan = QueryPlan(
-                    sql="",
-                    explanation=explanation,
-                    assumptions=(analysis.verified_summary,),
-                    visualization=analysis.visualization,
-                    mode="ai",
-                )
-                elapsed = time.monotonic() - started
-                result = QueryResult(
-                    sql="",
-                    dataframe=analysis.dataframe,
-                    row_count=len(analysis.dataframe),
-                    duration_seconds=elapsed,
-                )
-                validation_status = "calculated locally"
             st.session_state["last_query"] = {
                 "dataset": dataset_name,
                 "question": question,
-                "plan": plan,
-                "sql": "",
-                "validation_status": validation_status,
-                "validation_error": None,
-                "result": result,
-                "analysis_operation": analysis.operation,
-                "analysis_title": analysis.title,
-                "analysis_warning": warning,
+                "plan": answer.plan,
+                "sql": answer.result.sql if answer.result else answer.plan.sql,
+                "validation_status": answer.validation_status,
+                "validation_error": answer.validation_error,
+                "result": answer.result,
+                "answer": answer.answer,
+                "analysis_warning": answer.explanation_warning,
             }
-            history = st.session_state.get("query_history")
-            if not isinstance(history, dict):
-                history = {}
-                st.session_state["query_history"] = history
-            dataset_history = history.setdefault(dataset_name, [])
-            dataset_history.insert(
-                0,
-                create_audit_record(
-                    question,
-                    None,
-                    validation_status,
-                    "success" if result is not None else "clarification",
-                    time.monotonic() - started,
-                    result.row_count if result is not None else 0,
-                ),
+        except (LLMServiceError, SQLValidationError, OSError, sqlite3.Error, ValueError) as exc:
+            logger.exception("Could not complete the BizInsight question-answer flow.")
+            st.session_state["query_error"] = str(exc) or (
+                "The question could not be answered from the selected dataset."
             )
-            history[dataset_name] = dataset_history[:30]
-        except (LLMServiceError, ValueError) as exc:
-            st.session_state["query_error"] = str(exc)
-    else:
-        try:
-            plan = None
-            validated = None
-            validation_error = None
-            attempts = 1
-            with st.spinner("Generating and validating a read-only SQL query..."):
-                for attempt in range(attempts):
-                    plan = generate_query_plan(
-                        question=question,
-                        table_name=dataset_name,
-                        mode=mode.lower(),
-                        schema=schema,
-                        feedback=str(validation_error) if validation_error else None,
-                        categorical_values=_categorical_values(data, categorical_columns),
-                    )
-                    if not plan.sql:
-                        st.session_state["last_query"] = {
-                            "dataset": dataset_name,
-                            "question": question,
-                            "plan": plan,
-                            "sql": "",
-                            "validation_status": "not generated",
-                            "validation_error": None,
-                            "result": None,
-                        }
-                        break
-                    try:
-                        validated = validate_sql(plan.sql, dataset_name, schema=schema)
-                        validation_error = None
-                        break
-                    except SQLValidationError as exc:
-                        validation_error = exc
-                        if attempt + 1 == attempts:
-                            st.session_state["last_query"] = {
-                                "dataset": dataset_name,
-                                "question": question,
-                                "plan": plan,
-                                "sql": plan.sql,
-                                "validation_status": "rejected",
-                                "validation_error": str(exc),
-                                "result": None,
-                            }
-                if validated is not None and plan is not None:
-                    result = execute_query(validated.sql, dataset_name)
-                    st.session_state["last_query"] = {
-                        "dataset": dataset_name,
-                        "question": question,
-                        "plan": plan,
-                        "sql": result.sql,
-                        "validation_status": "passed",
-                        "validation_error": None,
-                        "result": result,
-                    }
-                    history = st.session_state.get("query_history")
-                    if not isinstance(history, dict):
-                        history = {}
-                        st.session_state["query_history"] = history
-                    dataset_history = history.setdefault(dataset_name, [])
-                    dataset_history.insert(
-                        0,
-                        create_audit_record(
-                            question,
-                            result.sql,
-                            "passed",
-                            result.status,
-                            result.duration_seconds,
-                            result.row_count,
-                        ),
-                    )
-                    history[dataset_name] = dataset_history[:30]
-        except LLMServiceError as exc:
-            st.session_state["query_error"] = str(exc)
 
 if st.session_state.get("query_error"):
     st.error(st.session_state["query_error"])
@@ -670,22 +546,21 @@ if last_query and last_query.get("dataset") == dataset_name:
     st.caption(f"Generation mode: {plan.mode.upper()} · Dataset: {dataset_display_name(dataset_name)}")
     if plan.clarification:
         st.info(plan.clarification)
-    if plan.explanation:
+    if last_query.get("answer"):
+        st.write(last_query["answer"])
+    elif plan.explanation and not plan.clarification:
         st.write(plan.explanation)
     if last_query.get("analysis_warning"):
         st.warning(
-            f"Local analysis completed, but Gemini could not explain it: "
+            f"The verified SQL result is still available, but Gemini could not provide an explanation: "
             f"{last_query['analysis_warning']}"
         )
-    if last_query["validation_status"] == "calculated locally":
-        st.success(
-            f"Verified local Pandas calculation: {last_query['analysis_title']} "
-            f"({last_query['analysis_operation']})."
-        )
-    elif last_query["validation_status"] == "passed":
+    if last_query["validation_status"] == "passed":
         st.success("SQL validation passed: one read-only query restricted to the active dataset.")
     elif last_query["validation_status"] == "rejected":
         st.error(f"SQL validation rejected the query: {last_query['validation_error']}")
+    elif last_query["validation_status"] == "needs clarification" and not plan.clarification:
+        st.error("No answer could be generated from the selected dataset schema.")
     if last_query["sql"]:
         with st.expander("Generated SQL"):
             st.code(last_query["sql"], language="sql")
@@ -712,17 +587,3 @@ if last_query and last_query.get("dataset") == dataset_name:
                         st.info("The query results are available, but the chart could not be rendered.")
         else:
             st.error(result.error or "Query execution failed.")
-
-with st.expander("Query history for this dataset"):
-    history = st.session_state.get("query_history", {}).get(dataset_name, [])
-    if not history:
-        st.caption("Queries run against this dataset during the current browser session appear here.")
-    else:
-        for item in history:
-            st.markdown(
-                f"**{item['timestamp']}** — {item['question']}  \n"
-                f"Validation: {item['validation_status']} · Execution: {item['execution_status']} · "
-                f"Rows: {item['row_count']} · Duration: {item['duration_seconds']:.3f}s"
-            )
-            if item["sql"]:
-                st.code(item["sql"], language="sql")
