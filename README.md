@@ -1,8 +1,8 @@
-# AI Business Intelligence Copilot
+# BizInsight
 
 **Ask questions. Get data-driven answers.**
 
-A local Streamlit application for exploring varied CSV and Excel datasets with Pandas profiling, local calculations, plain-English questions, and schema-driven charts. It includes a synthetic orders dataset and does not require business-specific columns.
+BizInsight is a local Streamlit application for exploring varied CSV and Excel datasets with Pandas profiling, local calculations, plain-English questions, and schema-driven charts. It includes a synthetic orders dataset and does not require business-specific columns.
 
 ## Business problem
 
@@ -18,6 +18,7 @@ Business users often need simple answers from tabular data but do not know SQL. 
 - A reproducible 600-row synthetic dataset, dataset-appropriate profiling, grounded summaries, and suitable Plotly charts.
 - CSV, XLSX, and XLS import with file-size, row-count, readability, and usable-table checks. Duplicate/blank headers are normalized, missing values are retained, and each upload is isolated in its own SQLite table.
 - Dataset-specific profile, preview, missing-value and duplicate-row statistics, descriptive numeric statistics, generated suggested questions, and session query history.
+- Generates up to 20 relevant suggested questions from the active dataset's inferred types, columns, and observed categorical values. Each suggestion is checked against the selected AI or Demo analysis path before it is shown; the list refreshes when the active dataset or mode changes.
 - Schema-driven charts include date trends, category counts, numeric distributions, numeric relationships, and correlations where the data supports them.
 - AI Mode supports dataset summaries, missing-value reports, numeric statistics, category comparisons, monthly trends, and numeric outlier checks; ambiguous requests ask for clarification.
 - Pytest coverage for data setup, SQL restrictions, read-only execution, demo/AI response parsing, file validation, and summaries.
@@ -59,6 +60,7 @@ src/
   data_loader.py
   dataset_profiler.py
   analysis_engine.py
+  question_generator.py
   database.py
   llm_service.py
   query_executor.py
@@ -156,7 +158,7 @@ AI Mode does not ask Gemini to generate SQL. Pandas first performs a supported c
 - Which category has the lowest profit margin?
 - Show the ten highest-value orders.
 
-Demo Mode is rule-based and intentionally limited to supported patterns. Suggestions are generated from the active dataset's schema. AI Mode supports local dataset summaries, missing-value analysis, numeric statistics, category comparisons, monthly trends, and outlier counts. It asks for clarification when the requested columns or intent cannot be inferred safely.
+Demo Mode is rule-based and intentionally limited to supported patterns. Suggested questions are derived from the active dataset's columns, data types, and observed category values, then filtered through the mode's supported analysis or SQL validation path. AI Mode's calculations are performed locally and supports dataset summaries, missing-value and distinct-value analysis, numeric statistics, category comparisons, monthly trends, and outlier counts. It asks for clarification when the requested columns or intent cannot be inferred safely. If a dataset cannot support ten distinct meaningful analyses, BizInsight states that limitation instead of padding the list with unsupported questions.
 
 ## Supported datasets
 

@@ -10,6 +10,7 @@ from src.database import ORDERS_SCHEMA, describe_schema
 SAFE_FUNCTIONS = {
     "abs", "avg", "cast", "case", "coalesce", "count", "date", "datetime", "if", "ifnull",
     "julianday", "length", "lower", "max", "min", "nullif", "round", "strftime",
+    "time_to_str", "ts_or_ds_to_timestamp",
     "substr", "sum", "total", "trim", "upper",
 }
 MAX_AST_NODES = 200

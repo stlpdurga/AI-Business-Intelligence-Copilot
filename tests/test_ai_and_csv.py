@@ -17,9 +17,9 @@ from src.llm_service import (
     generate_query_plan,
     list_gemini_text_models,
     parse_ai_response,
-    suggest_questions,
     test_gemini_connection as check_gemini_connection,
 )
+from src.question_generator import generate_suggested_questions
 from src.schema_inspector import schema_prompt
 
 
@@ -179,13 +179,144 @@ def test_demo_handles_telco_questions_from_the_active_schema():
     assert 'AVG(CAST("Monthly Charges" AS REAL))' in average_charges.sql
 
 
-def test_suggestions_use_uploaded_schema():
-    suggestions = suggest_questions(
-        {"department": "TEXT", "salary": "REAL", "hire_date": "TEXT"},
+def test_suggestions_are_dataset_specific_and_supported_in_both_modes():
+    frame = pd.DataFrame(
+        {
+            "Sales Amount ($)": [100, 200, 125, 300, 450, 90],
+            "Profit": [15, 20, -5, 50, 80, 2],
+            "Sales Region?": ["East", "West", "East", "North", "West", "South"],
+            "Order Date": pd.to_datetime(
+                ["2025-01-02", "2025-01-15", "2025-02-01", "2025-02-10", "2025-03-01", "2025-03-02"]
+            ),
+        }
     )
+    schema = {"Sales Amount ($)": "REAL", "Profit": "REAL", "Sales Region?": "TEXT", "Order Date": "DATE"}
 
-    assert any("department" in question.lower() for question in suggestions)
-    assert any("salary" in question.lower() for question in suggestions)
+    for mode in ("ai", "demo"):
+        suggestions = generate_suggested_questions(frame, mode, "sales_data", schema)
+        assert len(suggestions.questions) >= 10, suggestions.limitation
+        assert any("Sales Amount" in question for question in suggestions.questions)
+        assert any("Sales Region" in question for question in suggestions.questions)
+        assert any("Order Date" in question for question in suggestions.questions)
+        if mode == "ai":
+            from src.analysis_engine import analyze_dataset_question
+
+            for question in suggestions.questions:
+                analysis = analyze_dataset_question(question, frame)
+                assert analysis.clarification is None, question
+
+
+def test_suggestions_refresh_for_new_dataset_and_report_real_limitations():
+    from src.question_generator import generate_suggested_questions
+
+    first = pd.DataFrame(
+        {
+            "Revenue": [10, 20, 30, 40],
+            "Department": ["Sales", "HR", "Sales", "IT"],
+        }
+    )
+    second = pd.DataFrame(
+        {
+            "Temperature": [4, 8, 12, 16],
+            "Weather Zone": ["Dry", "Wet", "Dry", "Cold"],
+        }
+    )
+    first_suggestions = generate_suggested_questions(first, "demo", "first")
+    second_suggestions = generate_suggested_questions(second, "demo", "second")
+
+    assert len(first_suggestions.questions) >= 10
+    assert len(second_suggestions.questions) >= 10
+    assert not any("Revenue" in question or "Department" in question for question in second_suggestions.questions)
+    assert any("Temperature" in question for question in second_suggestions.questions)
+
+    limited = generate_suggested_questions(
+        pd.DataFrame({"Narrative": ["a long note", "another note", "third note"]}),
+        "ai",
+        "limited",
+    )
+    assert len(limited.questions) < 10
+    assert limited.limitation
+
+
+def test_categorical_only_dataset_gets_ten_supported_questions_in_both_modes(tmp_path):
+    from src.analysis_engine import analyze_dataset_question
+    from src.database import import_dataset, initialize_database
+    from src.query_executor import execute_query
+
+    frame = pd.DataFrame(
+        {
+            "Department": ["HR", "IT", "HR", "Sales", "IT", "Sales", "HR", "Legal"],
+            "Status": ["Open", "Closed", "Open", "Closed", "Open", "Open", "Closed", "Open"],
+        }
+    )
+    path = tmp_path / "business.db"
+    initialize_database(path)
+    table = import_dataset(frame, "categories.csv", b"categories-only", path)
+    schema = {"Department": "TEXT", "Status": "TEXT"}
+
+    for mode in ("ai", "demo"):
+        suggestions = generate_suggested_questions(frame, mode, table, schema)
+        assert len(suggestions.questions) >= 10, suggestions.limitation
+        for question in suggestions.questions:
+            if mode == "ai":
+                assert analyze_dataset_question(question, frame).clarification is None, question
+            else:
+                plan = generate_query_plan(question, table, schema=schema)
+                assert execute_query(plan.sql, table, path).status == "success", question
+
+
+def test_demo_suggestions_execute_for_unusual_column_names(tmp_path):
+    from src.database import import_dataset, initialize_database
+    from src.query_executor import execute_query
+
+    frame = pd.DataFrame(
+        {
+            "Sales Amount ($)": [100, 200, 125, 300, 450, 90],
+            "Profit": [15, 20, -5, 50, 80, 2],
+            "Sales Region?": ["East", "West", "East", "North", "West", "South"],
+            "Order Date": pd.to_datetime(
+                ["2025-01-02", "2025-01-15", "2025-02-01", "2025-02-10", "2025-03-01", "2025-03-02"]
+            ),
+        }
+    )
+    path = tmp_path / "business.db"
+    initialize_database(path)
+    table = import_dataset(frame, "sales.xlsx", b"unusual-sales", path)
+    schema = {"Sales Amount ($)": "REAL", "Profit": "REAL", "Sales Region?": "TEXT", "Order Date": "DATE"}
+    suggestions = generate_suggested_questions(frame, "demo", table, schema)
+
+    assert len(suggestions.questions) >= 10, suggestions.limitation
+    for question in suggestions.questions:
+        plan = generate_query_plan(question, table, schema=schema)
+        result = execute_query(plan.sql, table, path)
+        assert result.status == "success", question
+
+
+def test_excel_dataset_generates_and_runs_demo_suggestions(tmp_path):
+    from src.database import import_dataset, initialize_database
+    from src.query_executor import execute_query
+
+    workbook = io.BytesIO()
+    with pd.ExcelWriter(workbook, engine="openpyxl") as writer:
+        pd.DataFrame(
+            {
+                "Quarter Date": ["2025-01-02", "2025-02-02", "2025-03-02", "2025-04-02"],
+                "Net Revenue": [100, 150, 125, 220],
+                "Market Segment": ["Retail", "Online", "Retail", "Wholesale"],
+            }
+        ).to_excel(writer, index=False, sheet_name="Business Data")
+    frame = load_tabular_data(workbook.getvalue(), "business.xlsx", "Business Data")
+    path = tmp_path / "business.db"
+    initialize_database(path)
+    table = import_dataset(frame, "business.xlsx", workbook.getvalue(), path)
+    schema = {"Quarter Date": "DATE", "Net Revenue": "REAL", "Market Segment": "TEXT"}
+    suggestions = generate_suggested_questions(frame, "demo", table, schema)
+
+    assert len(suggestions.questions) >= 10, suggestions.limitation
+    for question in suggestions.questions:
+        plan = generate_query_plan(question, table, schema=schema)
+        result = execute_query(plan.sql, table, path)
+        assert result.status == "success", question
 
 
 def test_schema_prompt_includes_only_distinct_category_labels():

@@ -7,6 +7,7 @@ import pandas as pd
 import streamlit as st
 
 from config import (
+    APP_NAME,
     DATABASE_PATH,
     GEMINI_MODEL,
     get_google_api_key,
@@ -30,10 +31,10 @@ from src.llm_service import (
     explain_verified_analysis,
     generate_query_plan,
     list_gemini_text_models,
-    suggest_questions,
     test_gemini_connection,
 )
 from src.dataset_profiler import build_dataset_profile, infer_dataset_types
+from src.question_generator import generate_suggested_questions
 from src.query_executor import QueryResult, execute_query
 from src.sql_validator import SQLValidationError, validate_sql
 
@@ -77,7 +78,7 @@ def _categorical_values(
 
 
 st.set_page_config(
-    page_title="AI Business Intelligence Copilot",
+    page_title=APP_NAME,
     page_icon="📊",
     layout="wide",
 )
@@ -175,7 +176,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("AI Business Intelligence Copilot")
+st.title(APP_NAME)
 st.markdown(
     '<div class="bi-subtitle">Turn business data into actionable insights with AI.</div>',
     unsafe_allow_html=True,
@@ -192,7 +193,7 @@ except (OSError, sqlite3.Error, ValueError):
 api_key = get_google_api_key()
 api_key_source = get_google_api_key_source()
 with st.sidebar:
-    st.header("📊 Copilot")
+    st.header(f"📊 {APP_NAME}")
     st.caption("Ask a question, review its SQL, and verify the results.")
     st.subheader("Data source")
     if not datasets:
@@ -339,6 +340,9 @@ try:
     data = infer_dataset_types(load_dataset(dataset_name))
     schema = {
         str(column): (
+            "DATE"
+            if pd.api.types.is_datetime64_any_dtype(data[column])
+            else
             "INTEGER"
             if pd.api.types.is_bool_dtype(data[column])
             or pd.api.types.is_integer_dtype(data[column])
@@ -468,17 +472,18 @@ with st.expander("Dataset profile and preview", expanded=True):
             )
             show_dataframe(statistics, width="stretch", hide_index=True)
 
-questions = list(suggest_questions(schema))
-for column in categorical_columns:
-    sample_values = data[column].dropna().astype(str).drop_duplicates().head(2).tolist()
-    if sample_values:
-        sample = ", ".join(f"“{value[:32]}”" for value in sample_values)
-        questions.append(f"How many records belong to each {column}? Example values: {sample}.")
-        break
+suggestions = generate_suggested_questions(
+    data,
+    mode=mode.lower(),
+    table_name=dataset_name,
+    schema=schema,
+)
 
 with st.sidebar:
-    st.subheader("Suggested questions")
-    for index, example in enumerate(questions[:4]):
+    st.subheader(f"Suggested questions ({len(suggestions.questions)})")
+    if suggestions.limitation:
+        st.caption(suggestions.limitation)
+    for index, example in enumerate(suggestions.questions):
         if st.button(example, key=f"suggested_{dataset_name}_{index}", use_container_width=True):
             st.session_state["question_input"] = example
             st.rerun()
@@ -491,7 +496,7 @@ with st.form("question_form"):
         placeholder="For example: Which department has the highest average salary?",
         max_chars=1_000,
     )
-    submitted = st.form_submit_button("Ask Copilot", type="primary")
+    submitted = st.form_submit_button(f"Ask {APP_NAME}", type="primary")
 
 if submitted:
     st.session_state.pop("last_query", None)

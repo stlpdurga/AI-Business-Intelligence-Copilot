@@ -65,25 +65,6 @@ def parse_ai_response(response: str, mode: str = "ai") -> QueryPlan:
     )
 
 
-def suggest_questions(schema: dict[str, str]) -> tuple[str, ...]:
-    numeric = [column for column, kind in schema.items() if kind.upper() in {"INTEGER", "REAL", "NUMERIC"}]
-    dimensions = [
-        column
-        for column, kind in schema.items()
-        if kind.upper() not in {"INTEGER", "REAL", "NUMERIC"}
-        and not re.search(r"date|time", column, flags=re.IGNORECASE)
-    ]
-    suggestions = ["How many rows are in the active dataset?"]
-    if dimensions:
-        suggestions.append(f"How many records belong to each {dimensions[0]}?")
-    if numeric and dimensions:
-        suggestions.append(f"What is the average {numeric[0]} for each {dimensions[0]}?")
-        suggestions.append(f"Which {dimensions[0]} has the highest average {numeric[0]}?")
-    if numeric:
-        suggestions.append(f"What is the total {numeric[0]}?")
-    return tuple(suggestions[:4])
-
-
 def _quote(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
 
@@ -126,9 +107,8 @@ def _raise_provider_error(exc: Exception) -> None:
             and ("api_key_invalid" in provider_error or "api key not valid" in provider_error)
         ):
             message = (
-                "Google Gemini rejected the API credential. Check that GOOGLE_API_KEY is an "
-                "active Gemini API key from Google AI Studio and that it is loaded from the "
-                "expected source."
+                "Google Gemini rejected GOOGLE_API_KEY. Check that it is an active Gemini API "
+                "key from Google AI Studio and that it is loaded from the expected source."
             )
         elif status == 403:
             message = (
@@ -358,12 +338,24 @@ def _demo_plan(
     normalized = " ".join(question.lower().strip().rstrip("?.!").split())
     table = _quote(table_name)
     dimension = None
-    numeric = [name for name, kind in schema.items() if kind.upper() in {"INTEGER", "REAL", "NUMERIC"}]
+    numeric = [
+        name
+        for name, kind in schema.items()
+        if kind.upper() in {"INTEGER", "REAL", "NUMERIC"}
+        and not re.search(r"(?:^|[^a-z0-9])(?:id|key|uuid)(?:$|[^a-z0-9])", name, re.I)
+    ]
     dimensions = [
         name
         for name, kind in schema.items()
-        if kind.upper() not in {"INTEGER", "REAL", "NUMERIC"}
+        if kind.upper() not in {"INTEGER", "REAL", "NUMERIC", "DATE", "DATETIME"}
         and not re.search(r"date|time", name, flags=re.IGNORECASE)
+        and not re.search(r"(?:^|[^a-z0-9])(?:id|key|uuid)(?:$|[^a-z0-9])", name, re.I)
+    ]
+    date_columns = [
+        name
+        for name, kind in schema.items()
+        if kind.upper() in {"DATE", "DATETIME"}
+        or re.search(r"date|time|timestamp", name, flags=re.IGNORECASE)
     ]
 
     churn_column = find_churn_column(schema)
@@ -427,13 +419,105 @@ def _demo_plan(
     elif any(term in normalized for term in ("how many rows", "how many records", "row count", "number of rows")):
         sql = f"SELECT COUNT(*) AS row_count FROM {table}"
         explanation = "Counts the rows in the active dataset."
+    elif "distinct" in normalized and any(word in normalized for word in ("values", "categories", "records")):
+        column = next(
+            (name for name in schema if name.casefold() in question.casefold()),
+            next((name for name in numeric + dimensions + date_columns if name.casefold() in question.casefold()), None),
+        )
+        if not column:
+            raise LLMServiceError("Name the dataset column whose distinct values you want to count.")
+        sql = f"SELECT COUNT(DISTINCT {_quote(column)}) AS distinct_values FROM {table}"
+        explanation = f"Counts distinct, non-missing values in {column}."
+    elif any(term in normalized for term in ("non-missing", "non missing", "non-null", "non null")):
+        column = next(
+            (name for name in numeric if name.casefold() in question.casefold()),
+            None,
+        )
+        if not column:
+            raise LLMServiceError("Name a numeric column to count its observed values.")
+        sql = f"SELECT COUNT({_quote(column)}) AS observed_values FROM {table}"
+        explanation = f"Counts non-missing values in {column}."
+    elif "missing" in normalized and "values" in normalized:
+        column = next(
+            (name for name in schema if name.casefold() in question.casefold()),
+            None,
+        )
+        if column:
+            sql = f"SELECT COUNT(*) AS missing_values FROM {table} WHERE {_quote(column)} IS NULL"
+            explanation = f"Counts missing values in {column}."
+        else:
+            expressions = ", ".join(
+                f'SUM(CASE WHEN {_quote(name)} IS NULL THEN 1 ELSE 0 END) AS {_quote(name + " missing")}'
+                for name in list(schema)[:20]
+            )
+            sql = f"SELECT {expressions} FROM {table}"
+            explanation = "Counts missing values in each of the selected dataset columns."
+    elif "summar" in normalized or "overview" in normalized:
+        sql = f"SELECT COUNT(*) AS row_count FROM {table}"
+        explanation = "Counts the rows in the active dataset; the dataset profile shows its columns and types."
+    elif "descriptive statistics" in normalized:
+        column = next((name for name in numeric if name.casefold() in question.casefold()), None)
+        if not column:
+            raise LLMServiceError("Name a numeric column for descriptive statistics.")
+        quoted = _quote(column)
+        sql = (
+            f"SELECT COUNT({quoted}) AS value_count, SUM(CAST({quoted} AS REAL)) AS total, "
+            f"AVG(CAST({quoted} AS REAL)) AS average, MIN({quoted}) AS minimum, "
+            f"MAX({quoted}) AS maximum FROM {table}"
+        )
+        explanation = f"Calculates count, total, average, minimum, and maximum for {column}."
+    elif "median" in normalized:
+        column = next((name for name in numeric if name.casefold() in question.casefold()), None)
+        if not column:
+            raise LLMServiceError("Name one numeric column for the median calculation.")
+        quoted = _quote(column)
+        sql = (
+            f"SELECT AVG(value) AS median FROM ("
+            f"SELECT CAST({quoted} AS REAL) AS value FROM {table} "
+            f"WHERE {quoted} IS NOT NULL ORDER BY value "
+            f"LIMIT 2 - (SELECT COUNT({quoted}) FROM {table}) % 2 "
+            f"OFFSET (SELECT (COUNT({quoted}) - 1) / 2 FROM {table}))"
+        )
+        explanation = f"Calculates the median of observed values in {column}."
+    elif "range" in normalized:
+        column = next((name for name in numeric if name.casefold() in question.casefold()), None)
+        if not column:
+            raise LLMServiceError("Name one numeric column for the range calculation.")
+        quoted = _quote(column)
+        sql = f"SELECT MAX({quoted}) - MIN({quoted}) AS value_range FROM {table}"
+        explanation = f"Calculates the observed maximum minus minimum for {column}."
+    elif "trend" in normalized or "monthly" in normalized or "over time" in normalized:
+        date_column = next(
+            (name for name in date_columns if name.casefold() in question.casefold()),
+            date_columns[0] if len(date_columns) == 1 else None,
+        )
+        measure_column = next(
+            (name for name in numeric if name.casefold() in question.casefold()),
+            numeric[0] if len(numeric) == 1 else None,
+        )
+        if not date_column or not measure_column:
+            raise LLMServiceError("Name one date/time column and one numeric column for a trend.")
+        period = f"strftime('%Y-%m', {_quote(date_column)})"
+        sql = (
+            f"SELECT {period} AS period, SUM(CAST({_quote(measure_column)} AS REAL)) AS total "
+            f"FROM {table} WHERE {_quote(date_column)} IS NOT NULL "
+            f"GROUP BY {period} ORDER BY period"
+        )
+        explanation = f"Groups the observed {measure_column} values by month using {date_column}."
     else:
+        normalized_question = " ".join(re.findall(r"[a-z0-9]+", normalized))
         metric = next(
-            (name for name in numeric if name.lower().replace("_", " ") in normalized),
+            (
+                name for name in numeric
+                if " ".join(re.findall(r"[a-z0-9]+", name.casefold())) in normalized_question
+            ),
             numeric[0] if numeric else None,
         )
         dimension = next(
-            (name for name in dimensions if name.lower().replace("_", " ") in normalized),
+            (
+                name for name in dimensions
+                if " ".join(re.findall(r"[a-z0-9]+", name.casefold())) in normalized_question
+            ),
             dimensions[0] if dimensions else None,
         )
         aggregate = None
@@ -441,7 +525,15 @@ def _demo_plan(
             aggregate = "AVG"
         elif any(word in normalized for word in ("total", "sum")):
             aggregate = "SUM"
+        elif "minimum" in normalized or "lowest" in normalized:
+            aggregate = "MIN"
+        elif "maximum" in normalized or "highest" in normalized:
+            aggregate = "MAX"
         elif any(word in normalized for word in ("count", "how many")):
+            aggregate = "COUNT"
+        elif any(word in normalized for word in ("most common", "most frequent", "least common", "least frequent")):
+            aggregate = "COUNT"
+        elif "distinct" in normalized:
             aggregate = "COUNT"
         if metric and dimension and aggregate and any(
             token in normalized for token in ("each", "by", "per", "highest", "lowest", "most", "least")
@@ -459,10 +551,14 @@ def _demo_plan(
             alias = aggregate.lower() + "_" + re.sub(r"\W+", "_", metric).strip("_")
             sql = f"SELECT {measure} AS {_quote(alias)} FROM {table}"
             explanation = f"Calculates {aggregate.lower()} of {metric} in the active dataset."
-        elif dimension and any(word in normalized for word in ("how many", "count", "each")):
+        elif dimension and any(
+            word in normalized
+            for word in ("how many", "count", "each", "most common", "most frequent", "least common", "least frequent")
+        ):
+            direction = "ASC" if any(word in normalized for word in ("least", "lowest")) else "DESC"
             sql = (
                 f"SELECT {_quote(dimension)}, COUNT(*) AS row_count FROM {table} "
-                f"GROUP BY {_quote(dimension)} ORDER BY row_count DESC"
+                f"GROUP BY {_quote(dimension)} ORDER BY row_count {direction}"
             )
             explanation = f"Counts dataset rows for each value of {dimension}."
         else:

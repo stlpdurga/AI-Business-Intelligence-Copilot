@@ -4,6 +4,7 @@ from pathlib import Path
 from dotenv import dotenv_values, load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
+APP_NAME = "BizInsight"
 _GOOGLE_API_KEY_WAS_SET_BEFORE_DOTENV = bool(
     os.getenv("GOOGLE_API_KEY", "").strip()
 )

@@ -166,14 +166,74 @@ def analyze_dataset_question(question: str, frame: pd.DataFrame) -> DatasetAnaly
             f"{', '.join(all_columns[:20])}.",
         )
 
+    if any(word in text for word in ("insight", "summar", "kpi", "visual", "overview", "important finding")):
+        return _summary_analysis(data)
+
+    if "distinct" in text or "unique" in text:
+        targets = mentioned or (
+            all_columns
+            if any(phrase in text for phrase in ("all columns", "each column"))
+            else []
+        )
+        if not targets:
+            return DatasetAnalysis(
+                "clarification",
+                "Clarification needed",
+                pd.DataFrame(),
+                "",
+                "Name the column whose distinct values you want to count.",
+            )
+        result = pd.DataFrame(
+            [
+                {
+                    "column": column,
+                    "distinct_values": int(data[column].nunique(dropna=True)),
+                }
+                for column in targets[:MAX_ANALYSIS_COLUMNS]
+            ]
+        )
+        return DatasetAnalysis(
+            "distinct_values",
+            "Distinct values",
+            result,
+            f"Counted distinct non-missing values locally for {len(result)} selected columns.",
+        )
+
+    if any(phrase in text for phrase in ("non-missing", "non missing", "non-null", "non null", "observed values")):
+        targets = mentioned or (numeric if len(numeric) == 1 else [])
+        if not targets:
+            return DatasetAnalysis(
+                "clarification",
+                "Clarification needed",
+                pd.DataFrame(),
+                "",
+                "Name one column to count its observed, non-missing values.",
+            )
+        result = pd.DataFrame(
+            [
+                {
+                    "column": column,
+                    "observed_values": int(data[column].notna().sum()),
+                }
+                for column in targets[:MAX_ANALYSIS_COLUMNS]
+            ]
+        )
+        return DatasetAnalysis(
+            "observed_values",
+            "Observed values",
+            result,
+            f"Counted non-missing values locally for {len(result)} selected columns.",
+        )
+
     if any(word in text for word in ("missing", "null", "empty", "incomplete")):
+        target_columns = mentioned or all_columns
         report = pd.DataFrame(
             {
-                "column": all_columns,
-                "missing_count": [int(data[column].isna().sum()) for column in all_columns],
+                "column": target_columns,
+                "missing_count": [int(data[column].isna().sum()) for column in target_columns],
                 "missing_percent": [
                     round(float(data[column].isna().mean() * 100), 2) if len(data) else 0
-                    for column in all_columns
+                    for column in target_columns
                 ],
             }
         )
@@ -249,7 +309,12 @@ def analyze_dataset_question(question: str, frame: pd.DataFrame) -> DatasetAnaly
                 "",
                 "The selected date and numeric columns have no overlapping usable values.",
             )
-        dated["period"] = dated[date_column].dt.to_period("M").astype(str)
+        dated["period"] = (
+            dated[date_column]
+            .dt.tz_localize(None)
+            .dt.to_period("M")
+            .astype(str)
+        )
         trend = (
             dated.groupby("period", as_index=False)[value_column]
             .sum()
@@ -265,7 +330,7 @@ def analyze_dataset_question(question: str, frame: pd.DataFrame) -> DatasetAnaly
             visualization="line",
         )
 
-    if any(word in text for word in ("average", "mean", "median", "minimum", "maximum", "describe", "statistics", "numeric")) and not re.search(r"\b(by|per|across|each)\b", text):
+    if any(word in text for word in ("average", "mean", "median", "minimum", "maximum", "describe", "statistics", "numeric", "total", "sum", "range")) and not re.search(r"\b(by|per|across|each)\b", text):
         all_numeric_requested = any(
             phrase in text
             for phrase in ("all numeric", "numeric columns", "descriptive statistics", "statistics")
@@ -300,6 +365,8 @@ def analyze_dataset_question(question: str, frame: pd.DataFrame) -> DatasetAnaly
                         "median": float(values.median()),
                         "minimum": float(values.min()),
                         "maximum": float(values.max()),
+                        "sum": float(values.sum()),
+                        "range": float(values.max() - values.min()),
                     }
                 )
         result = pd.DataFrame(summaries)
@@ -310,9 +377,15 @@ def analyze_dataset_question(question: str, frame: pd.DataFrame) -> DatasetAnaly
             f"Computed count, mean, median, minimum, and maximum locally for {len(result)} numeric columns.",
         )
 
-    if any(word in text for word in ("top", "highest", "most", "compare", "comparison", "group", "category", "categories", "each")):
+    if any(word in text for word in ("top", "highest", "most", "least common", "least frequent", "compare", "comparison", "group", "category", "categories", "each")):
         dimensions = mentioned_categories or (categories if len(categories) == 1 else [])
-        measures = mentioned_numeric or (numeric if len(numeric) == 1 else [])
+        frequency_request = any(
+            phrase in text
+            for phrase in ("common", "frequent", "record count", "how many records", "count")
+        )
+        measures = (
+            mentioned_numeric or (numeric if len(numeric) == 1 else [])
+        ) if not frequency_request or mentioned_numeric else []
         if len(dimensions) != 1:
             return DatasetAnalysis(
                 "clarification",
@@ -337,10 +410,11 @@ def analyze_dataset_question(question: str, frame: pd.DataFrame) -> DatasetAnaly
         if measures:
             measure = measures[0]
             operation = "mean" if any(word in text for word in ("average", "mean")) else "sum"
+            ascending = any(word in text for word in ("least", "lowest", "fewest"))
             grouped = (
                 data.groupby(dimension, dropna=True)[measure]
                 .agg(operation)
-                .sort_values(ascending=False)
+                .sort_values(ascending=ascending)
                 .head(limit)
                 .rename(f"{operation}_{measure}")
                 .reset_index()
@@ -352,6 +426,7 @@ def analyze_dataset_question(question: str, frame: pd.DataFrame) -> DatasetAnaly
                 .dropna()
                 .astype(str)
                 .value_counts()
+                .sort_values(ascending=any(word in text for word in ("least", "lowest", "fewest")))
                 .head(limit)
                 .rename_axis(dimension)
                 .reset_index(name="record_count")
@@ -364,9 +439,6 @@ def analyze_dataset_question(question: str, frame: pd.DataFrame) -> DatasetAnaly
             summary,
             visualization="bar",
         )
-
-    if any(word in text for word in ("insight", "summar", "kpi", "visual", "overview", "important finding")):
-        return _summary_analysis(data)
 
     # Generic counts and dataset-level questions can be answered without guessing columns.
     if any(word in text for word in ("how many rows", "row count", "number of records", "dataset size")):

@@ -61,7 +61,12 @@ def build_dashboard_charts(frame: pd.DataFrame) -> list[tuple[str, object]]:
         date_column, measure = dates[0], numeric[0]
         trend = data[[date_column, measure]].dropna().copy()
         if not trend.empty:
-            trend["_period"] = trend[date_column].dt.to_period("M").astype(str)
+            trend["_period"] = (
+                trend[date_column]
+                .dt.tz_localize(None)
+                .dt.to_period("M")
+                .astype(str)
+            )
             trend = trend.groupby("_period", as_index=False)[measure].sum()
             charts.append(
                 (
