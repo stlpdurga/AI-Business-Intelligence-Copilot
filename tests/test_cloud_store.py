@@ -8,6 +8,7 @@ from src.cloud_store import (
     create_authenticated_client,
     download_dataset_file,
     list_question_history,
+    upsert_user_profile,
     user_cache_database_path,
 )
 
@@ -136,3 +137,73 @@ def test_user_cache_database_path_is_unique_and_does_not_expose_user_id():
     assert first_path != second_path
     assert first_user not in str(first_path)
     assert second_user not in str(second_path)
+
+
+def test_profile_upsert_uses_auth_user_id_and_omits_unverified_email():
+    user_id = str(uuid.uuid4())
+    captured = {}
+
+    class FakeQuery:
+        def upsert(self, row, on_conflict):
+            assert on_conflict == "user_id"
+            captured["row"] = row
+            return self
+
+        def execute(self):
+            return SimpleNamespace(data=[])
+
+    class FakeClient:
+        def table(self, name):
+            assert name == "bi_profiles"
+            return FakeQuery()
+
+    user = SimpleNamespace(
+        id=user_id,
+        email="private@example.test",
+        email_confirmed_at=None,
+        confirmed_at=None,
+        user_metadata={
+            "name": "BizInsight User",
+            "avatar_url": "javascript:alert(1)",
+        },
+    )
+
+    upsert_user_profile(FakeClient(), user)
+
+    assert captured["row"]["user_id"] == user_id
+    assert captured["row"]["email"] is None
+    assert captured["row"]["email_verified"] is False
+    assert captured["row"]["display_name"] == "BizInsight User"
+    assert captured["row"]["avatar_url"] is None
+
+
+def test_profile_upsert_keeps_a_confirmed_email_and_https_avatar():
+    user_id = str(uuid.uuid4())
+    captured = {}
+
+    class FakeQuery:
+        def upsert(self, row, on_conflict):
+            assert on_conflict == "user_id"
+            captured["row"] = row
+            return self
+
+        def execute(self):
+            return SimpleNamespace(data=[])
+
+    class FakeClient:
+        def table(self, name):
+            assert name == "bi_profiles"
+            return FakeQuery()
+
+    user = SimpleNamespace(
+        id=user_id,
+        email="user@example.test",
+        email_confirmed_at="2026-01-01T00:00:00Z",
+        user_metadata={"avatar_url": "https://avatars.example.test/user.png"},
+    )
+
+    upsert_user_profile(FakeClient(), user)
+
+    assert captured["row"]["email"] == "user@example.test"
+    assert captured["row"]["email_verified"] is True
+    assert captured["row"]["avatar_url"] == "https://avatars.example.test/user.png"

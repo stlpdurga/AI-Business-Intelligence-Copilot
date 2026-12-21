@@ -6,8 +6,10 @@ import logging
 import math
 import re
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pandas as pd
@@ -95,6 +97,56 @@ def create_authenticated_client(
         raise AuthenticationError("Your sign-in session is no longer valid. Please sign in again.")
     _uuid(user.id, "user")
     return client, user
+
+
+def upsert_user_profile(client: Client, user: Any) -> None:
+    user_id = _uuid(str(getattr(user, "id", "")), "user")
+    metadata = getattr(user, "user_metadata", None)
+    if not isinstance(metadata, dict):
+        metadata = {}
+
+    def bounded_text(value: Any, maximum: int) -> str | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        return value.strip()[:maximum]
+
+    raw_email = bounded_text(getattr(user, "email", None), 320)
+    email_verified = bool(
+        raw_email
+        and getattr(user, "email_confirmed_at", None)
+    )
+    display_name = bounded_text(
+        metadata.get("full_name") or metadata.get("name") or metadata.get("preferred_username"),
+        255,
+    )
+    avatar_url = bounded_text(metadata.get("avatar_url") or metadata.get("picture"), 2_048)
+    if avatar_url:
+        try:
+            parsed_avatar_url = urlsplit(avatar_url)
+            valid_avatar_url = (
+                parsed_avatar_url.scheme == "https"
+                and bool(parsed_avatar_url.hostname)
+                and not parsed_avatar_url.username
+                and not parsed_avatar_url.password
+            )
+        except ValueError:
+            valid_avatar_url = False
+        if not valid_avatar_url:
+            avatar_url = None
+
+    row = {
+        "user_id": user_id,
+        "email": raw_email if email_verified else None,
+        "email_verified": email_verified,
+        "display_name": display_name,
+        "avatar_url": avatar_url,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        client.table("bi_profiles").upsert(row, on_conflict="user_id").execute()
+    except (PostgrestAPIError, httpx.HTTPError) as exc:
+        logger.error("User profile save failed (%s).", type(exc).__name__)
+        raise CloudStoreError("Your verified BizInsight profile could not be saved.") from exc
 
 
 def list_dataset_uploads(client: Client, owner_id: str) -> list[dict[str, Any]]:

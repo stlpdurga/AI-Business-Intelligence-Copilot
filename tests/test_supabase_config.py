@@ -1,7 +1,7 @@
 import base64
 import json
 
-from config import get_supabase_config
+from config import get_supabase_config, get_supabase_config_status
 
 
 def _legacy_jwt(role: str) -> str:
@@ -19,6 +19,26 @@ def test_supabase_config_accepts_https_project_and_publishable_key(monkeypatch):
     )
 
 
+def test_supabase_config_loads_streamlit_cloud_secrets(monkeypatch):
+    import streamlit as st
+
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_ANON_KEY", raising=False)
+    monkeypatch.setattr(
+        st,
+        "secrets",
+        {
+            "SUPABASE_URL": "https://cloud-project.supabase.co",
+            "SUPABASE_ANON_KEY": "sb_publishable_cloud-test",
+        },
+    )
+
+    assert get_supabase_config() == (
+        "https://cloud-project.supabase.co",
+        "sb_publishable_cloud-test",
+    )
+
+
 def test_supabase_config_rejects_service_role_credentials(monkeypatch):
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
     for service_key in ("sb_secret_private-key", _legacy_jwt("service_role")):
@@ -33,3 +53,28 @@ def test_supabase_config_rejects_insecure_remote_urls_but_allows_local_developme
 
     monkeypatch.setenv("SUPABASE_URL", "http://localhost:54321")
     assert get_supabase_config() == ("http://localhost:54321", "local-test-key")
+
+
+def test_supabase_config_status_names_missing_settings_without_echoing_values(monkeypatch):
+    def empty_setting(name):
+        assert name in {"SUPABASE_URL", "SUPABASE_ANON_KEY"}
+        return ""
+
+    monkeypatch.setattr("config._read_setting", empty_setting)
+
+    config, issue = get_supabase_config_status()
+
+    assert config is None
+    assert issue == "Missing required setting(s): SUPABASE_URL, SUPABASE_ANON_KEY."
+
+
+def test_supabase_config_status_rejects_service_role_key_with_safe_message(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_ANON_KEY", "sb_secret_do-not-use")
+
+    config, issue = get_supabase_config_status()
+
+    assert config is None
+    assert issue is not None
+    assert "service-role keys are rejected" in issue
+    assert "do-not-use" not in issue

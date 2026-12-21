@@ -84,12 +84,14 @@ async function beginSignIn(provider, redirectTo, button) {
     "popup=yes,width=560,height=720,resizable=yes,scrollbars=yes",
   );
   try {
+    const options = {
+      redirectTo,
+      skipBrowserRedirect: true,
+    };
+    if (provider === "azure") options.scopes = "email";
     const { data, error } = await client.auth.signInWithOAuth({
       provider,
-      options: {
-        redirectTo,
-        skipBrowserRedirect: true,
-      },
+      options,
     });
     if (error) throw error;
     if (!data?.url) throw new Error("OAuth did not return a sign-in URL.");
@@ -101,7 +103,10 @@ async function beginSignIn(provider, redirectTo, button) {
     }
   } catch (error) {
     if (popup && !popup.closed) popup.close();
-    showMessage("Sign-in could not be started. Check that the provider is enabled in Supabase.", true);
+    showMessage(
+      "Sign-in could not be started. Check the Supabase project URL, public key, and provider settings.",
+      true,
+    );
   } finally {
     loginInProgress = false;
     button.disabled = false;

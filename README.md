@@ -153,24 +153,65 @@ The app loads `.env` from the project root with `python-dotenv`; a process-level
 
 ## Supabase Auth and hosted persistence
 
-Supabase configuration is required; the app fails closed and does not show uploaded data until it can verify a user session. Set up a Supabase project and:
+The app loads `SUPABASE_URL` and `SUPABASE_ANON_KEY` from the process environment, project-root `.env`, or Streamlit secrets. It rejects missing/placeholders, insecure remote URLs, and service-role keys, and remains fail-closed until Supabase verifies the signed-in user. The setup page reports which setting is missing without printing credential values.
 
-1. Apply `supabase/migrations/20261221000000_bizinsight_user_data.sql` in the Supabase SQL Editor. It creates the owner-scoped tables, enables RLS, grants only authenticated-user operations, and creates the private `bizinsight-datasets` bucket with upload-size and MIME-type limits.
-2. In **Authentication → Providers**, enable Google, Azure (Microsoft), and GitHub. Put each provider's client ID and secret in the corresponding Supabase provider settings, never in BizInsight or source control. Configure each identity provider's OAuth callback URL as shown in Supabase; it has the form `https://<project-ref>.supabase.co/auth/v1/callback`.
-3. In **Authentication → URL Configuration**, set the Site URL to your deployed Streamlit app and add the exact app URL to Redirect URLs. For local development, also allow `http://localhost:8501/`. If needed, set `SUPABASE_AUTH_REDIRECT_URL` to an allowed full app URL.
-4. Configure the Supabase project URL and **anon/publishable** key in local `.env` or Streamlit secrets:
+### Configure the existing Supabase project
 
-   ```toml
-   SUPABASE_URL = "https://<project-ref>.supabase.co"
-   SUPABASE_ANON_KEY = "<publishable-or-anon-key>"
-   GOOGLE_API_KEY = "<your-existing-Gemini-key>"
+1. In the Supabase dashboard, select the existing project. Open **Project Settings → API** (or **Connect**) and copy the **Project URL** and the **publishable key** (`sb_publishable_...`) or legacy **anon/public key**. Do not copy a secret/service-role key.
+2. Apply each unapplied migration in `supabase/migrations/` in filename order, using the Supabase SQL Editor or the Supabase CLI linked to this project. The first migration creates user-owned datasets, analyses, question history, RLS policies, and a private Storage bucket. The profile migration adds `bi_profiles`, backfills existing users, and adds owner-only policies; both use safe create-if-absent/backfill patterns and preserve existing rows.
+3. Configure the provider callback URL shown on the Supabase provider page. It has this form:
+
+   ```text
+   https://<project-ref>.supabase.co/auth/v1/callback
    ```
 
-   The anon/publishable key is intended for browser applications; the migration's RLS policies enforce user ownership. Never put a Supabase service-role key in the app, `.env.example`, or Streamlit secrets.
+   This is the identity-provider callback. Separately, under **Authentication → URL Configuration**, set **Site URL** to the full BizInsight app URL and add that exact URL to **Redirect URLs**. Add `http://localhost:8501/` for local development. Set `SUPABASE_AUTH_REDIRECT_URL` only when the automatic current-origin URL is not the exact allowed app URL.
+
+### Configure Google OAuth
+
+1. In Google Cloud Console, select or create the OAuth project and configure the OAuth consent screen/audience for the users you intend to allow.
+2. Create an OAuth client ID with application type **Web application**. Add the BizInsight origin (scheme + host, no path) to **Authorized JavaScript origins**.
+3. Add the Supabase callback URL above to **Authorized redirect URIs**.
+4. In Supabase **Authentication → Providers → Google**, enable the provider and enter the Google client ID and client secret. In the consent configuration, keep the standard `openid`, `email`, and `profile` scopes.
+
+### Configure Microsoft OAuth
+
+1. In Microsoft Entra admin center, create an **App registration**. Select the intended supported account type: organization-only, any organizational directory, or organizational plus personal Microsoft accounts. That choice controls who can authenticate.
+2. Add the Supabase callback URL above as a **Web** redirect URI. Create a client secret and copy its **Value** (not its secret ID).
+3. In Supabase **Authentication → Providers → Azure**, enable the provider and enter the client ID and secret. BizInsight requests the required `email` scope.
+4. Supabase defaults to the `common` tenant. If the registration is personal-Microsoft-only, set the provider tenant URL to `https://login.microsoftonline.com/consumers`; for an organization-only registration, set its tenant-specific URL.
+5. Microsoft can return unverified email claims in some configurations. Configure the `xms_edov` optional claim as recommended by Supabase and do not use email as the account identifier. BizInsight keys ownership to the verified Supabase user UUID; it stores an email only when Supabase marks it confirmed.
+
+### Configure GitHub OAuth
+
+1. In GitHub **Settings → Developer settings → OAuth Apps**, create an OAuth App. Set its homepage URL to BizInsight and its **Authorization callback URL** to the Supabase callback above.
+2. Generate a client secret.
+3. In Supabase **Authentication → Providers → GitHub**, enable the provider and enter the GitHub client ID and client secret. Do not enable Device Flow.
+4. GitHub users with private or unavailable email addresses can still sign in. The profile email is left blank unless Supabase marks it confirmed; user data remains owned by the Supabase user UUID.
+
+### Configure local and Streamlit Cloud settings
+
+For local development, add the following to the project-root `.env` (do not commit `.env`):
+
+```dotenv
+SUPABASE_URL=https://<project-ref>.supabase.co
+SUPABASE_ANON_KEY=<publishable-or-anon-key>
+SUPABASE_AUTH_REDIRECT_URL=http://localhost:8501/
+```
+
+For Streamlit Community Cloud, open the deployed app's **Manage app → Settings → Secrets**, paste TOML like this, save, and reboot the app:
+
+```toml
+SUPABASE_URL = "https://<project-ref>.supabase.co"
+SUPABASE_ANON_KEY = "<publishable-or-anon-key>"
+SUPABASE_AUTH_REDIRECT_URL = "https://<your-app>.streamlit.app/"
+```
+
+Do not add OAuth client secrets or a service-role key to Streamlit secrets, GitHub repository files, or frontend code. The provider client secrets belong only in the relevant Supabase Auth provider settings. GitHub repository secrets do not automatically become Streamlit Cloud secrets.
 
 Uploaded files are stored in the private Supabase bucket under the authenticated user's UUID. Profiles, calculated statistics, insight narratives, chart metadata, and successful question answers are stored in owner-scoped Postgres rows. The app uses the user's access token for PostgREST and Storage requests so RLS remains active. A local cache is isolated by a one-way hash of the authenticated UUID. Question history can be searched, filtered, reopened, deleted individually, or cleared after explicit confirmation. No existing project-root SQLite database is migrated, deleted, or overwritten.
 
-Google, Microsoft, and GitHub OAuth callbacks and Supabase RLS require a configured Supabase project and provider credentials. Without those credentials, the integration can be tested locally only up to the fail-closed setup screen; do not treat provider authentication or hosted storage as verified.
+The browser stores the Supabase session using PKCE and submits only the access token to Streamlit; the refresh token remains in browser storage. The server verifies the token with Supabase before loading any user's data. OAuth provider secrets, live callback behavior, RLS isolation, and Streamlit Cloud deployment cannot be verified until the existing Supabase project, providers, migrations, and Streamlit Cloud secrets are configured.
 
 The dashboard theme uses the reference palette (`#91B6F8`, `#B0D0F8`, `#C5E1FA`, `#B59BE4`, `#A386D9`, `#9270D2`), with white card surfaces and dark navy text.
 

@@ -12,7 +12,7 @@ from config import (
     get_google_api_key,
     get_google_api_key_source,
     get_supabase_auth_redirect_url,
-    get_supabase_config,
+    get_supabase_config_status,
 )
 from src.analytics import summarize_results
 from src.automatic_insights import generate_automatic_insights
@@ -31,6 +31,7 @@ from src.cloud_store import (
     save_dataset_analysis,
     save_question_history,
     store_dataset_upload,
+    upsert_user_profile,
     user_cache_database_path,
 )
 from src.data_loader import excel_sheet_names, load_tabular_data
@@ -377,17 +378,30 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-supabase_config = get_supabase_config()
+supabase_config, supabase_config_issue = get_supabase_config_status()
 if not supabase_config:
     st.subheader("Secure sign-in setup required")
     st.warning(
         "BizInsight is fail-closed until Supabase Auth and the user-scoped database are configured. "
         "No dataset or history data is accessible without a verified sign-in."
     )
+    st.error(supabase_config_issue or "Supabase configuration is invalid.")
     st.markdown(
-        "Set `SUPABASE_URL` and `SUPABASE_ANON_KEY` in the local `.env` or Streamlit secrets, "
-        "apply the migration in `supabase/migrations/`, and enable Google, Microsoft, and GitHub "
-        "providers in Supabase Auth. Provider secrets belong in Supabase, not in this repository."
+        "For local development, set these values in the project-root `.env`. "
+        "For Streamlit Cloud, open **Manage app → Settings → Secrets**, add the TOML below, "
+        "save, then reboot the app. Do not put provider client secrets or a service-role key here."
+    )
+    st.code(
+        'SUPABASE_URL = "https://<project-ref>.supabase.co"\n'
+        'SUPABASE_ANON_KEY = "<publishable-or-anon-key>"\n'
+        'SUPABASE_AUTH_REDIRECT_URL = "https://<your-app>.streamlit.app/"',
+        language="toml",
+    )
+    st.markdown(
+        "Then apply every migration in `supabase/migrations/` to the existing Supabase project, "
+        "enable Google, Azure (Microsoft), and GitHub in **Authentication → Providers**, and add "
+        "the app URL under **Authentication → URL Configuration → Redirect URLs**. "
+        "The identity-provider callback is `https://<project-ref>.supabase.co/auth/v1/callback`."
     )
     st.stop()
 
@@ -429,7 +443,7 @@ try:
         st.session_state.pop("supabase_auth_state", None)
         private_prefixes = (
             "last_query_", "query_error_", "question_input_",
-            "pending_suggested_question_", "opened_history_entry_",
+            "pending_suggested_question_", "opened_history_entry_", "profile_ready_",
         )
         for key in tuple(st.session_state):
             if key.startswith(private_prefixes):
@@ -463,6 +477,15 @@ except (CloudStoreError, ValueError) as exc:
     st.stop()
 
 user_id = str(current_user.id)
+profile_ready_key = f"profile_ready_{user_id}"
+if not st.session_state.get(profile_ready_key):
+    try:
+        upsert_user_profile(supabase_client, current_user)
+    except CloudStoreError as exc:
+        logger.exception("Could not save the verified user's BizInsight profile.")
+        st.error(str(exc))
+        st.stop()
+    st.session_state[profile_ready_key] = True
 database_path = user_cache_database_path(user_id)
 api_key = get_google_api_key()
 api_key_source = get_google_api_key_source()
@@ -501,7 +524,12 @@ if previous_dataset != dataset_name:
 with st.sidebar:
     st.header(f"📊 {APP_NAME}")
     st.caption("Ask a question, review its SQL, and verify the results.")
-    st.caption(f"Signed in as {current_user.email or 'authenticated user'}")
+    confirmed_email = (
+        current_user.email
+        if getattr(current_user, "email_confirmed_at", None)
+        else None
+    )
+    st.caption(f"Signed in as {confirmed_email or 'authenticated user'}")
     st.subheader("Data source")
     st.selectbox(
         "Active dataset",

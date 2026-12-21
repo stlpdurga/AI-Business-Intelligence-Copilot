@@ -98,23 +98,37 @@ def _read_setting(name: str) -> str:
         return ""
 
 
-def get_supabase_config() -> tuple[str, str] | None:
+def get_supabase_config_status() -> tuple[tuple[str, str] | None, str | None]:
     supabase_url = _read_setting("SUPABASE_URL")
     anon_key = _read_setting("SUPABASE_ANON_KEY")
-    if (
-        not supabase_url
-        or not anon_key
-        or "your-project-ref" in supabase_url.lower()
-        or "your-supabase" in anon_key.lower()
-        or not _is_secure_supabase_url(supabase_url)
-        or _is_service_role_key(anon_key)
-    ):
-        return None
-    return supabase_url.rstrip("/"), anon_key
+    missing = [
+        name
+        for name, value in (
+            ("SUPABASE_URL", supabase_url),
+            ("SUPABASE_ANON_KEY", anon_key),
+        )
+        if not value
+    ]
+    if missing:
+        return None, f"Missing required setting(s): {', '.join(missing)}."
+    if "your-project-ref" in supabase_url.lower() or "your-supabase" in anon_key.lower():
+        return None, "Replace the Supabase placeholder values with your project's URL and public key."
+    if not _is_secure_supabase_url(supabase_url):
+        return None, "SUPABASE_URL must be an HTTPS project URL (localhost is allowed for development)."
+    if _is_service_role_key(anon_key):
+        return None, "SUPABASE_ANON_KEY must be a publishable/anon key; service-role keys are rejected."
+    return (supabase_url.rstrip("/"), anon_key), None
+
+
+def get_supabase_config() -> tuple[str, str] | None:
+    return get_supabase_config_status()[0]
 
 
 def _is_secure_supabase_url(value: str) -> bool:
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return False
     if not parsed.scheme or not parsed.hostname or parsed.username or parsed.password:
         return False
     return parsed.scheme == "https" or parsed.hostname in {"localhost", "127.0.0.1"}
