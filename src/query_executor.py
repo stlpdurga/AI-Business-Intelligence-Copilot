@@ -1,6 +1,7 @@
 import logging
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,7 +39,7 @@ def execute_query(
         return int(time.monotonic() > deadline)
 
     try:
-        with connect_readonly(path, table_name, time_budget_exceeded) as conn:
+        with closing(connect_readonly(path, table_name, time_budget_exceeded)) as conn:
             cursor = conn.execute(validated.sql)
             rows = cursor.fetchmany(max_rows)
             columns = [item[0] for item in cursor.description or []]

@@ -4,6 +4,7 @@ import logging
 import re
 import sqlite3
 import uuid
+from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 from typing import Callable
@@ -51,7 +52,7 @@ def _registered_table(table_name: str, path: Path) -> bool:
     if not path.exists():
         return False
     try:
-        with sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
             has_registry = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                 (DATASET_REGISTRY,),
@@ -95,7 +96,7 @@ def _insert_sample(conn: sqlite3.Connection, frame: pd.DataFrame) -> None:
 
 def initialize_database(path: Path = DATABASE_PATH) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         _create_table(conn, "orders")
         if conn.execute('SELECT COUNT(*) FROM "orders"').fetchone()[0] == 0:
             _insert_sample(conn, generate_sample_data())
@@ -127,7 +128,7 @@ def import_dataset(
     )
     columns = ", ".join(_quote_identifier(column) for column in frame.columns)
     placeholders = ", ".join("?" for _ in frame.columns)
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute(
             f'CREATE TABLE IF NOT EXISTS {_quote_identifier(DATASET_REGISTRY)} '
             "(table_name TEXT PRIMARY KEY, display_name TEXT NOT NULL)"
@@ -167,7 +168,7 @@ def replace_uploaded_data(frame: pd.DataFrame, path: Path = DATABASE_PATH) -> in
     columns = ", ".join(_quote_identifier(column) for column in frame.columns)
     placeholders = ", ".join("?" for _ in frame.columns)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute('DROP TABLE IF EXISTS "uploaded_orders"')
         conn.execute(f'CREATE TABLE "uploaded_orders" ({definitions})')
         conn.executemany(
@@ -180,7 +181,7 @@ def replace_uploaded_data(frame: pd.DataFrame, path: Path = DATABASE_PATH) -> in
 def list_datasets(path: Path = DATABASE_PATH) -> list[str]:
     if not path.exists():
         return []
-    with sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) as conn:
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
         tables = {
             row[0]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -207,7 +208,7 @@ def dataset_display_name(table_name: str, path: Path = DATABASE_PATH) -> str:
         return "Imported orders"
     if not _DYNAMIC_TABLE.fullmatch(table_name) or not path.exists():
         return table_name
-    with sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) as conn:
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
         row = conn.execute(
             f"SELECT display_name FROM {_quote_identifier(DATASET_REGISTRY)} WHERE table_name=?",
             (table_name,),
@@ -224,7 +225,7 @@ def _has_rows(conn: sqlite3.Connection, table_name: str) -> bool:
 def load_dataset(table_name: str, path: Path = DATABASE_PATH) -> pd.DataFrame:
     if not _valid_table_name(table_name, path):
         raise ValueError("Unsupported dataset table.")
-    with sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) as conn:
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
         return pd.read_sql_query(
             f"SELECT * FROM {_quote_identifier(table_name)}",
             conn,
@@ -269,7 +270,7 @@ def connect_readonly(
 def describe_schema(table_name: str = "orders", path: Path = DATABASE_PATH) -> dict[str, str]:
     if not _valid_table_name(table_name, path):
         raise ValueError("Unsupported dataset table.")
-    with sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True) as conn:
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
         rows = conn.execute(
             f"PRAGMA table_info({_quote_identifier(table_name)})"
         ).fetchall()
