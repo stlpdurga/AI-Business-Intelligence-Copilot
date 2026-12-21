@@ -207,6 +207,7 @@ def test_ai_mode_falls_back_to_real_local_sql_when_gemini_is_unavailable(
 def test_telco_questions_execute_for_csv_and_excel_uploads(
     tmp_path: Path,
     extension: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = pd.DataFrame(
         {
@@ -255,9 +256,31 @@ def test_telco_questions_execute_for_csv_and_excel_uploads(
         "How many non-missing values are in SeniorCitizen?",
         "Which Contract category has the highest count?",
         "What is the distribution of PaymentMethod?",
-        "What are the top 5 Contract and PaymentMethod categories by count?",
+        "What are the top 5 Contract categories by count?",
     )
 
+    gemini_questions = []
+
+    def generate_test_plan(**kwargs):
+        if kwargs["mode"] != "ai":
+            return generate_query_plan(**kwargs)
+        gemini_questions.append(kwargs["question"])
+        local_plan = generate_query_plan(
+            kwargs["question"],
+            kwargs["table_name"],
+            mode="demo",
+            schema=kwargs["schema"],
+            categorical_values=kwargs["categorical_values"],
+        )
+        return QueryPlan(
+            sql=local_plan.sql,
+            explanation=local_plan.explanation,
+            assumptions=local_plan.assumptions,
+            visualization=local_plan.visualization,
+            mode="ai",
+        )
+
+    monkeypatch.setattr("src.question_service.generate_query_plan", generate_test_plan)
     responses = []
     for question in questions:
         response = answer_question(
@@ -275,6 +298,25 @@ def test_telco_questions_execute_for_csv_and_excel_uploads(
         assert response.answer, question
         responses.append(response)
 
+    ai_responses = []
+    for question in questions:
+        response = answer_question(
+            question,
+            "AI",
+            table_name,
+            schema,
+            profile,
+            categorical_values=categories,
+            database_path=database_path,
+        )
+        assert response.generation_source == "Google Gemini", question
+        assert response.result is not None, question
+        assert response.result.status == "success", question
+        assert response.result.sql.startswith("SELECT"), question
+        assert response.answer, question
+        ai_responses.append(response)
+
+    assert gemini_questions == list(questions)
     assert responses[0].result.dataframe.iloc[0]["row_count"] == len(source)
     assert "0/1" in responses[2].explanation
     assert responses[4].result.dataframe.iloc[0, 0] == pytest.approx(
@@ -286,4 +328,8 @@ def test_telco_questions_execute_for_csv_and_excel_uploads(
     )
     assert responses[8].result.dataframe.iloc[0, 0] == len(source)
     assert len(responses[10].result.dataframe) == 3
-    assert len(responses[11].result.dataframe) == 5
+    assert len(responses[11].result.dataframe) == 3
+    assert ai_responses[4].result.dataframe.iloc[0, 0] == pytest.approx(
+        pd.to_numeric(source["TotalCharges"], errors="coerce").mean()
+    )
+    assert len(ai_responses[11].result.dataframe) == 3

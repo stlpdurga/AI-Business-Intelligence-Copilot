@@ -164,7 +164,7 @@ Demo Mode is rule-based and intentionally limited to supported patterns. Suggest
 
 ## Supported datasets
 
-Upload CSV, XLSX, or XLS from the sidebar. Excel imports include a worksheet selector. Files are limited to 20 MB and 100,000 rows; XLSX and XLS support requires `openpyxl` and `xlrd`, installed through `requirements.txt`. No business-specific columns are required. Duplicate headers are made unique, blank headers get generated names, and missing values are reported rather than rejected. Uploaded data is stored in a dataset-specific local SQLite table; choose the active dataset in the sidebar. Uploads are not sent to Google Gemini.
+Upload CSV, XLSX, or XLS from the sidebar. Excel imports include a worksheet selector. Files are limited to 20 MB and 100,000 rows; XLSX and XLS support requires `openpyxl` and `xlrd`, installed through `requirements.txt`. No business-specific columns are required. Duplicate headers are made unique, blank headers get generated names, and missing values are reported rather than rejected. Uploaded data is stored in a dataset-specific local SQLite table; choose the active dataset in the sidebar. Raw sample rows are not sent to Gemini for SQL generation; the question, table and column schema, types, and bounded category labels may be sent. The optional explanation request may send a bounded profile and verified query results.
 
 ## Security and data handling
 

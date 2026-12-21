@@ -22,8 +22,11 @@ def schema_prompt(
             )
     return (
         f'Approved SQLite table: "{table_name}"\n'
+        "Execution environment: local SQLite database, queried with Python sqlite3 in read-only mode.\n"
+        "SQL dialect: SQLite.\n"
         "Only these columns are available:\n"
         f"{rendered}\n"
         f"{value_context}"
-        "Use only this table and these columns. Column names must be quoted when needed."
+        "Use only this table and these columns. Column names must be quoted when needed. "
+        "Raw sample rows are intentionally not sent; use the schema and observed category labels only."
     )

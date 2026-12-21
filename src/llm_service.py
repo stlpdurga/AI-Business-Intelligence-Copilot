@@ -32,12 +32,23 @@ class QueryPlan:
 
 
 def parse_ai_response(response: str, mode: str = "ai") -> QueryPlan:
-    try:
-        payload: Any = json.loads(response)
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise LLMServiceError("The AI returned an invalid response. Please try again.") from exc
-    if not isinstance(payload, dict):
-        raise LLMServiceError("The AI response did not contain a query plan.")
+    if not isinstance(response, str) or not response.strip():
+        raise LLMServiceError("Google Gemini returned an empty response. Please try again.")
+
+    text = response.strip().lstrip("\ufeff")
+    payload = _response_json(text)
+    if payload is None:
+        sql, explanation = _response_sql(text)
+        if not sql:
+            raise LLMServiceError(
+                "Google Gemini returned an invalid response without a readable SQL query or query plan."
+            )
+        return QueryPlan(
+            sql=sql,
+            explanation=explanation,
+            assumptions=(),
+            mode=mode,
+        )
 
     sql = payload.get("sql", "")
     explanation = payload.get("explanation", "")
@@ -65,6 +76,70 @@ def parse_ai_response(response: str, mode: str = "ai") -> QueryPlan:
         mode=mode,
         clarification=clarification,
     )
+
+
+def _response_json(response: str) -> dict[str, Any] | None:
+    candidates = [response]
+    candidates.extend(
+        match.group(1).strip()
+        for match in re.finditer(r"```(?:json)?\s*(.*?)```", response, re.DOTALL | re.IGNORECASE)
+    )
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        try:
+            payload = json.loads(candidate)
+        except (json.JSONDecodeError, TypeError):
+            payload = None
+        if isinstance(payload, dict):
+            return payload
+        for match in re.finditer(r"\{", candidate):
+            try:
+                payload, _ = decoder.raw_decode(candidate[match.start():])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict) and "sql" in payload:
+                return payload
+    return None
+
+
+def _response_sql(response: str) -> tuple[str, str]:
+    fences = list(
+        re.finditer(
+            r"```(?P<language>[a-zA-Z0-9_-]*)\s*(?P<sql>.*?)```",
+            response,
+            re.DOTALL,
+        )
+    )
+    for fence in fences:
+        sql = fence.group("sql").strip()
+        language = fence.group("language").casefold()
+        if language in {"sql", "sqlite", "sqlite3"} or re.match(
+            r"(?is)^(?:SELECT|WITH)\b", sql
+        ):
+            explanation = (response[:fence.start()] + response[fence.end():]).strip()
+            return sql, explanation
+
+    labelled = re.search(
+        r"(?is)\bSQL\s*:\s*(.*?)(?=\n\s*(?:(?:Explanation|Assumptions|Notes)\s*:|(?:This query|The query|In summary)\b)|\Z)",
+        response,
+    )
+    if labelled:
+        return labelled.group(1).strip(), response[:labelled.start()].strip()
+
+    statement = re.search(r"(?is)\b(?:SELECT|WITH)\b", response)
+    if not statement:
+        return "", ""
+    sql = response[statement.start():].strip()
+    explanation = response[:statement.start()].strip()
+    trailing = re.search(
+        r"(?im)(?:;\s*(?:\r?\n\s*)?|\r?\n\s*)"
+        r"(?:(?:Explanation|Assumptions|Notes)\s*:|(?:This query|The query|In summary)\b).*\Z",
+        sql,
+    )
+    if trailing:
+        explanation = "\n".join(part for part in (explanation, sql[trailing.start():].strip()) if part)
+        sql = sql[:trailing.start()].strip()
+    return sql, explanation
 
 
 def _quote(identifier: str) -> str:
@@ -754,7 +829,9 @@ def generate_query_plan(
     api_key = _validated_google_api_key(api_key)
 
     system_message = (
-        "Translate the user's business question into exactly one read-only SQLite SELECT query. "
+        "Translate the user's exact business question into exactly one read-only SQLite SELECT query. "
+        "The query runs locally against the approved SQLite table using Python's sqlite3 driver; "
+        "use SQLite SQL syntax and functions. "
         "Use only the approved table and columns in the supplied schema. Do not infer unavailable "
         "fields. Do not include markdown or SQL comments. Never return multiple statements. "
         "Use a reasonable LIMIT. Respond only as JSON with keys: sql, explanation, assumptions "

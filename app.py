@@ -71,6 +71,11 @@ def _categorical_values(
     return values_by_column
 
 
+def _queue_suggested_question(question: str) -> None:
+    st.session_state["question_input"] = question
+    st.session_state["pending_suggested_question"] = question
+
+
 st.set_page_config(
     page_title=APP_NAME,
     page_icon="📊",
@@ -483,10 +488,13 @@ with st.sidebar:
     if suggestions.limitation:
         st.caption(suggestions.limitation)
     for index, example in enumerate(suggestions.questions):
-        if st.button(example, key=f"suggested_{dataset_name}_{index}", use_container_width=True):
-            st.session_state["question_input"] = example
-            st.session_state["pending_question_submission"] = True
-            st.rerun()
+        st.button(
+            example,
+            key=f"suggested_{dataset_name}_{index}",
+            use_container_width=True,
+            on_click=_queue_suggested_question,
+            args=(example,),
+        )
 
 st.subheader("Ask your data")
 with st.form("question_form"):
@@ -497,7 +505,10 @@ with st.form("question_form"):
         max_chars=1_000,
     )
     submitted = st.form_submit_button(f"Ask {APP_NAME}", type="primary")
-submitted = submitted or bool(st.session_state.pop("pending_question_submission", False))
+pending_question = st.session_state.pop("pending_suggested_question", None)
+if pending_question is not None:
+    question = pending_question
+    submitted = True
 
 if submitted:
     st.session_state.pop("last_query", None)

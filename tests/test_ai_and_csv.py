@@ -100,11 +100,48 @@ def test_parses_structured_ai_response():
     assert plan.assumptions == ("Use the selected dataset.",)
 
 
+@pytest.mark.parametrize(
+    ("response", "expected_sql"),
+    [
+        (
+            "The query is below:\n```sql\nSELECT COUNT(*) AS row_count FROM orders;\n```\n"
+            "This query counts the dataset rows.",
+            "SELECT COUNT(*) AS row_count FROM orders;",
+        ),
+        (
+            "This query counts the rows:\n"
+            "SELECT COUNT(*) AS row_count FROM orders;\n"
+            "Explanation: It returns one count.",
+            "SELECT COUNT(*) AS row_count FROM orders",
+        ),
+        (
+            "SELECT COUNT(*) AS row_count FROM orders\n"
+            "Explanation: It returns one count.",
+            "SELECT COUNT(*) AS row_count FROM orders",
+        ),
+        (
+            "SQL: SELECT COUNT(*) AS row_count FROM orders;\n"
+            "Explanation: It returns one count.",
+            "SELECT COUNT(*) AS row_count FROM orders;",
+        ),
+    ],
+)
+def test_parses_sql_from_fences_and_explanatory_text(response, expected_sql):
+    plan = parse_ai_response(response)
+
+    assert plan.sql == expected_sql
+    assert plan.mode == "ai"
+
+
 def test_rejects_malformed_ai_response():
     with pytest.raises(LLMServiceError):
         parse_ai_response("not json")
     with pytest.raises(LLMServiceError):
         parse_ai_response('{"sql": 4, "explanation": "x", "assumptions": []}')
+    with pytest.raises(LLMServiceError, match="empty response"):
+        parse_ai_response(" \n ")
+    with pytest.raises(LLMServiceError, match="readable SQL"):
+        parse_ai_response("The answer is 42.")
 
 
 def test_parses_ai_clarification_without_sql():
@@ -350,6 +387,10 @@ def test_schema_prompt_includes_only_distinct_category_labels():
     assert '"Churn" observed category values' in prompt
     assert "distinct values only; no rows" in prompt
     assert "'Yes', 'No'" in prompt
+    assert 'Approved SQLite table: "customers"' in prompt
+    assert "SQL dialect: SQLite." in prompt
+    assert "read-only mode" in prompt
+    assert "Raw sample rows are intentionally not sent" in prompt
 
 
 def test_gemini_connection_check_makes_a_real_provider_call(monkeypatch):
