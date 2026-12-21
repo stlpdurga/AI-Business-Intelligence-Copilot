@@ -1,7 +1,11 @@
 import base64
 import json
 
-from config import get_supabase_config, get_supabase_config_status
+from config import (
+    get_supabase_auth_redirect_url,
+    get_supabase_config,
+    get_supabase_config_status,
+)
 
 
 def _legacy_jwt(role: str) -> str:
@@ -30,6 +34,7 @@ def test_supabase_config_loads_streamlit_cloud_secrets(monkeypatch):
         {
             "SUPABASE_URL": "https://cloud-project.supabase.co",
             "SUPABASE_ANON_KEY": "sb_publishable_cloud-test",
+            "SUPABASE_AUTH_REDIRECT_URL": "https://bizinsight.streamlit.app/",
         },
     )
 
@@ -37,6 +42,46 @@ def test_supabase_config_loads_streamlit_cloud_secrets(monkeypatch):
         "https://cloud-project.supabase.co",
         "sb_publishable_cloud-test",
     )
+    assert get_supabase_auth_redirect_url() == "https://bizinsight.streamlit.app/"
+
+
+def test_streamlit_secrets_take_precedence_over_stale_environment_values(monkeypatch):
+    import streamlit as st
+
+    monkeypatch.setenv("SUPABASE_URL", "https://stale-project.supabase.co")
+    monkeypatch.setenv("SUPABASE_ANON_KEY", "stale-anon-key")
+    monkeypatch.setattr(
+        st,
+        "secrets",
+        {
+            "SUPABASE_URL": "https://configured-project.supabase.co",
+            "SUPABASE_ANON_KEY": "sb_publishable_configured",
+        },
+    )
+
+    assert get_supabase_config() == (
+        "https://configured-project.supabase.co",
+        "sb_publishable_configured",
+    )
+
+
+def test_secrets_loading_exception_falls_back_without_logging_secret_values(monkeypatch, caplog):
+    import streamlit as st
+
+    class BrokenSecrets:
+        def __getitem__(self, name):
+            assert name in {"SUPABASE_URL", "SUPABASE_ANON_KEY"}
+            raise ValueError("untrusted TOML detail")
+
+    monkeypatch.setattr(st, "secrets", BrokenSecrets())
+    monkeypatch.setenv("SUPABASE_URL", "https://environment-project.supabase.co")
+    monkeypatch.setenv("SUPABASE_ANON_KEY", "environment-public-key")
+
+    assert get_supabase_config() == (
+        "https://environment-project.supabase.co",
+        "environment-public-key",
+    )
+    assert "untrusted TOML detail" not in caplog.text
 
 
 def test_supabase_config_rejects_service_role_credentials(monkeypatch):

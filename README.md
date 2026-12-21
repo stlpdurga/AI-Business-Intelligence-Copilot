@@ -153,7 +153,7 @@ The app loads `.env` from the project root with `python-dotenv`; a process-level
 
 ## Supabase Auth and hosted persistence
 
-The app loads `SUPABASE_URL` and `SUPABASE_ANON_KEY` from the process environment, project-root `.env`, or Streamlit secrets. It rejects missing/placeholders, insecure remote URLs, and service-role keys, and remains fail-closed until Supabase verifies the signed-in user. The setup page reports which setting is missing without printing credential values.
+The app loads `SUPABASE_URL` and `SUPABASE_ANON_KEY` from top-level Streamlit secrets first, then falls back per setting to the process environment/project-root `.env`. It reads `SUPABASE_AUTH_REDIRECT_URL` the same way. It rejects missing/placeholders, insecure remote URLs, and service-role keys, and remains fail-closed until Supabase verifies the signed-in user. The setup page reports which setting is missing without printing credential values. If values are already in Streamlit Cloud, check that they are top-level entries for the correct app, then save and reboot; GitHub repository secrets are not automatically available to Streamlit.
 
 ### Configure the existing Supabase project
 

@@ -1,11 +1,13 @@
 import base64
 import json
+import logging
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values, load_dotenv
 
+logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent
 APP_NAME = "BizInsight"
 _GOOGLE_API_KEY_WAS_SET_BEFORE_DOTENV = bool(
@@ -84,18 +86,28 @@ def get_google_api_key_source() -> str:
 
 
 def _read_setting(name: str) -> str:
-    value = os.getenv(name, "").strip()
-    if value:
-        return value
+    environment_value = os.getenv(name, "").strip()
     try:
         import streamlit as st
-        from streamlit.errors import StreamlitSecretNotFoundError
+        from streamlit.errors import StreamlitAPIException, StreamlitSecretNotFoundError
     except ImportError:
-        return ""
+        return environment_value
     try:
-        return str(st.secrets.get(name, "")).strip()
+        secret_value = st.secrets[name]
     except (FileNotFoundError, StreamlitSecretNotFoundError):
-        return ""
+        return environment_value
+    except KeyError:
+        return environment_value
+    except (OSError, ValueError, StreamlitAPIException) as exc:
+        logger.warning(
+            "Streamlit secrets could not be read for %s (%s); using environment configuration.",
+            name,
+            type(exc).__name__,
+        )
+        return environment_value
+    if secret_value is None:
+        return environment_value
+    return str(secret_value).strip() or environment_value
 
 
 def get_supabase_config_status() -> tuple[tuple[str, str] | None, str | None]:

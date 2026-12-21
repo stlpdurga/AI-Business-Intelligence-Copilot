@@ -397,6 +397,14 @@ if not supabase_config:
         'SUPABASE_AUTH_REDIRECT_URL = "https://<your-app>.streamlit.app/"',
         language="toml",
     )
+    st.caption(
+        "`SUPABASE_AUTH_REDIRECT_URL` is optional if BizInsight can detect its current app URL. "
+        "If set, it must be the exact deployed app origin allowed in Supabase Auth."
+    )
+    st.caption(
+        "If you already added these values, check that they are top-level keys in this app's "
+        "Streamlit Cloud Secrets, then save and reboot. GitHub repository secrets are not read by Streamlit."
+    )
     st.markdown(
         "Then apply every migration in `supabase/migrations/` to the existing Supabase project, "
         "enable Google, Azure (Microsoft), and GitHub in **Authentication → Providers**, and add "
