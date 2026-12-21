@@ -1,0 +1,16 @@
+{
+  "name": "bizinsight-supabase-auth",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.57.4",
+    "streamlit-component-lib": "^2.0.0"
+  },
+  "devDependencies": {
+    "vite": "^6.3.5"
+  }
+}

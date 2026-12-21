@@ -1,5 +1,8 @@
+import base64
+import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values, load_dotenv
 
@@ -78,3 +81,59 @@ def get_google_api_key_source() -> str:
     if secret and secret.lower() not in _GOOGLE_API_KEY_PLACEHOLDERS:
         return "Streamlit secrets"
     return "not configured"
+
+
+def _read_setting(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if value:
+        return value
+    try:
+        import streamlit as st
+        from streamlit.errors import StreamlitSecretNotFoundError
+    except ImportError:
+        return ""
+    try:
+        return str(st.secrets.get(name, "")).strip()
+    except (FileNotFoundError, StreamlitSecretNotFoundError):
+        return ""
+
+
+def get_supabase_config() -> tuple[str, str] | None:
+    supabase_url = _read_setting("SUPABASE_URL")
+    anon_key = _read_setting("SUPABASE_ANON_KEY")
+    if (
+        not supabase_url
+        or not anon_key
+        or "your-project-ref" in supabase_url.lower()
+        or "your-supabase" in anon_key.lower()
+        or not _is_secure_supabase_url(supabase_url)
+        or _is_service_role_key(anon_key)
+    ):
+        return None
+    return supabase_url.rstrip("/"), anon_key
+
+
+def _is_secure_supabase_url(value: str) -> bool:
+    parsed = urlsplit(value)
+    if not parsed.scheme or not parsed.hostname or parsed.username or parsed.password:
+        return False
+    return parsed.scheme == "https" or parsed.hostname in {"localhost", "127.0.0.1"}
+
+
+def _is_service_role_key(value: str) -> bool:
+    key = value.strip()
+    if key.lower().startswith(("sb_secret_", "service_role_")):
+        return True
+    parts = key.split(".")
+    if len(parts) != 3:
+        return False
+    try:
+        payload_text = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_text).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(payload, dict) and payload.get("role") == "service_role"
+
+
+def get_supabase_auth_redirect_url() -> str | None:
+    return _read_setting("SUPABASE_AUTH_REDIRECT_URL") or None

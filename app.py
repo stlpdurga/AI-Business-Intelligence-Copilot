@@ -1,22 +1,42 @@
 import logging
-import re
 import sqlite3
+import uuid
+from urllib.parse import urlsplit
 
 import pandas as pd
 import streamlit as st
 
 from config import (
     APP_NAME,
-    DATABASE_PATH,
     GEMINI_MODEL,
     get_google_api_key,
     get_google_api_key_source,
+    get_supabase_auth_redirect_url,
+    get_supabase_config,
 )
 from src.analytics import summarize_results
+from src.automatic_insights import generate_automatic_insights
+from src.auth_component import auth_widget
 from src.chart_builder import build_chart, build_dashboard_charts
+from src.cloud_store import (
+    AuthenticationError,
+    CloudStoreError,
+    clear_question_history,
+    create_authenticated_client,
+    delete_question_history_entry,
+    download_dataset_file,
+    get_dataset_analysis,
+    list_dataset_uploads,
+    list_question_history,
+    save_dataset_analysis,
+    save_question_history,
+    store_dataset_upload,
+    user_cache_database_path,
+)
 from src.data_loader import excel_sheet_names, load_tabular_data
 from src.database import (
-    dataset_display_name,
+    dataset_table_name_for_id,
+    describe_schema,
     import_dataset,
     initialize_database,
     list_datasets,
@@ -27,7 +47,7 @@ from src.llm_service import (
     list_gemini_text_models,
     test_gemini_connection,
 )
-from src.dataset_profiler import build_dataset_profile, infer_dataset_types
+from src.dataset_profiler import build_dataset_profile, infer_dataset_types, is_sensitive_column
 from src.question_generator import generate_suggested_questions
 from src.question_service import answer_question
 from src.sql_validator import SQLValidationError
@@ -53,14 +73,8 @@ def _categorical_values(
     columns: list[str],
 ) -> dict[str, tuple[str, ...]]:
     values_by_column = {}
-    sensitive_tokens = {
-        "id", "name", "email", "phone", "address", "postal", "zip",
-        "account", "subscriber", "customer", "client", "employee", "student", "user",
-    }
     for column in columns:
-        normalized_name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", column)
-        name_tokens = set(re.split(r"[_\s-]+", normalized_name.lower()))
-        if sensitive_tokens & name_tokens:
+        if is_sensitive_column(column):
             continue
         distinct = frame[column].dropna().astype(str).drop_duplicates()
         if not 1 <= len(distinct) <= 12:
@@ -71,9 +85,191 @@ def _categorical_values(
     return values_by_column
 
 
-def _queue_suggested_question(question: str) -> None:
-    st.session_state["question_input"] = question
-    st.session_state["pending_suggested_question"] = question
+def _queue_suggested_question(question: str, user_id: str) -> None:
+    st.session_state[f"question_input_{user_id}"] = question
+    st.session_state[f"pending_suggested_question_{user_id}"] = question
+
+
+def _auth_redirect_url() -> str:
+    candidate = get_supabase_auth_redirect_url()
+    if not candidate:
+        try:
+            candidate = st.context.url
+        except (AttributeError, RuntimeError):
+            candidate = "http://localhost:8501/"
+    parsed = urlsplit(candidate)
+    if not parsed.scheme or not parsed.netloc:
+        raise ValueError("Set SUPABASE_AUTH_REDIRECT_URL to the full BizInsight app URL.")
+    if parsed.scheme != "https" and parsed.hostname not in {"localhost", "127.0.0.1"}:
+        raise ValueError("The BizInsight OAuth redirect URL must use HTTPS outside local development.")
+    return f"{parsed.scheme}://{parsed.netloc}/"
+
+
+def _complete_sign_in(state: dict | None) -> None:
+    if not isinstance(state, dict) or not state.get("access_token"):
+        return
+    st.session_state["supabase_auth_state"] = {
+        "access_token": str(state["access_token"]),
+    }
+    for parameter in ("code", "error", "error_description", "state"):
+        if parameter in st.query_params:
+            del st.query_params[parameter]
+    st.rerun()
+
+
+def _ensure_dataset_cached(
+    client,
+    owner_id: str,
+    dataset: dict,
+    database_path,
+) -> None:
+    dataset_id = str(dataset["id"])
+    table_name = str(dataset["table_name"])
+    marker = f"cached_dataset_{owner_id}_{dataset_id}"
+    if (
+        st.session_state.get(marker) == dataset.get("sha256")
+        and table_name in list_datasets(database_path)
+    ):
+        return
+    file_bytes = download_dataset_file(client, owner_id, dataset)
+    frame = load_tabular_data(file_bytes, str(dataset["filename"]), dataset.get("sheet_name"))
+    imported_table = import_dataset(
+        frame,
+        str(dataset["filename"]),
+        file_bytes,
+        path=database_path,
+        dataset_id=dataset_id,
+    )
+    if imported_table != table_name:
+        raise CloudStoreError("The saved dataset does not match its secure local table reference.")
+    st.session_state[marker] = dataset.get("sha256")
+
+
+def _reset_history_page(owner_id: str) -> None:
+    st.session_state[f"history_page_{owner_id}"] = 0
+
+
+def _show_history_page(client, owner_id: str, dataset_rows: list[dict]) -> None:
+    st.subheader("Question history")
+    st.caption("Saved answers belong to your signed-in account. Reopening shows the original verified result.")
+    search_key = f"history_search_{owner_id}"
+    filter_key = f"history_dataset_filter_{owner_id}"
+    page_key = f"history_page_{owner_id}"
+    opened_key = f"opened_history_entry_{owner_id}"
+    with st.container():
+        search_column, filter_column = st.columns([2, 1])
+        with search_column:
+            search = st.text_input(
+                "Search saved questions",
+                key=search_key,
+                on_change=_reset_history_page,
+                args=(owner_id,),
+                placeholder="Search question text",
+            )
+        dataset_labels = {
+            "all": "All datasets",
+            "sample": "Built-in sample dataset",
+            **{str(row["id"]): str(row["filename"]) for row in dataset_rows},
+        }
+        with filter_column:
+            dataset_filter = st.selectbox(
+                "Filter by dataset",
+                list(dataset_labels),
+                format_func=dataset_labels.get,
+                key=filter_key,
+                on_change=_reset_history_page,
+                args=(owner_id,),
+            )
+
+    page = max(0, int(st.session_state.get(page_key, 0)))
+    try:
+        history, total = list_question_history(
+            client,
+            owner_id,
+            search=search,
+            dataset_id=dataset_filter if dataset_filter not in {"all", "sample"} else None,
+            sample_only=dataset_filter == "sample",
+            offset=page * 50,
+            page_size=50,
+        )
+    except CloudStoreError as exc:
+        st.error(str(exc))
+        return
+
+    if total == 0:
+        st.info("No saved questions match this search.")
+    else:
+        st.caption(f"{total:,} saved answers")
+        for entry in history:
+            with st.container(border=True):
+                st.markdown(f"**{entry['question']}**")
+                st.caption(
+                    f"{entry['dataset_name']} · {entry['created_at']} · "
+                    f"{entry['generation_source']}"
+                )
+                open_column, delete_column = st.columns([1, 1])
+                with open_column:
+                    if st.button("Open saved answer", key=f"history_open_{entry['id']}"):
+                        st.session_state[opened_key] = entry
+                with delete_column:
+                    if st.button("Delete", key=f"history_delete_{entry['id']}"):
+                        try:
+                            delete_question_history_entry(client, owner_id, str(entry["id"]))
+                            if st.session_state.get(opened_key, {}).get("id") == entry["id"]:
+                                st.session_state.pop(opened_key, None)
+                            st.rerun()
+                        except CloudStoreError as exc:
+                            st.error(str(exc))
+
+    page_count = max(1, (total + 49) // 50)
+    previous_column, page_column, next_column = st.columns([1, 2, 1])
+    with previous_column:
+        if st.button("Previous", disabled=page == 0, key="history_previous"):
+            st.session_state[page_key] = page - 1
+            st.rerun()
+    with page_column:
+        st.caption(f"Page {page + 1} of {page_count}")
+    with next_column:
+        if st.button("Next", disabled=page + 1 >= page_count, key="history_next"):
+            st.session_state[page_key] = page + 1
+            st.rerun()
+
+    opened = st.session_state.get(opened_key)
+    if opened:
+        st.divider()
+        st.subheader("Saved answer")
+        st.markdown("**Business question**")
+        st.write(opened["question"])
+        st.markdown("**Generated SQL**")
+        st.code(opened["sql"], language="sql")
+        st.success("Original SQL execution status: successful.")
+        st.markdown("**Observed result**")
+        show_dataframe(pd.DataFrame(opened.get("result") or []), width="stretch", hide_index=True)
+        st.markdown("**Business answer**")
+        st.write(opened["answer"])
+        if opened.get("explanation"):
+            st.markdown("**Explanation**")
+            st.write(opened["explanation"])
+
+    st.divider()
+    with st.expander("Clear saved question history"):
+        confirmed = st.checkbox(
+            "I understand this permanently deletes all of my saved question history.",
+            key=f"confirm_clear_history_{owner_id}",
+        )
+        if st.button(
+            "Clear all history",
+            disabled=not confirmed,
+            key=f"clear_all_history_{owner_id}",
+        ):
+            try:
+                clear_question_history(client, owner_id)
+                st.session_state.pop(opened_key, None)
+                st.session_state[page_key] = 0
+                st.success("Your saved question history was cleared.")
+                st.rerun()
+            except CloudStoreError as exc:
+                st.error(str(exc))
 
 
 st.set_page_config(
@@ -181,41 +377,146 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-try:
-    initialize_database()
-    datasets = list_datasets()
-except (OSError, sqlite3.Error, ValueError):
-    logger.exception("Could not initialize the business database.")
-    st.error("The business database could not be opened. Check the configured database path and permissions.")
+supabase_config = get_supabase_config()
+if not supabase_config:
+    st.subheader("Secure sign-in setup required")
+    st.warning(
+        "BizInsight is fail-closed until Supabase Auth and the user-scoped database are configured. "
+        "No dataset or history data is accessible without a verified sign-in."
+    )
+    st.markdown(
+        "Set `SUPABASE_URL` and `SUPABASE_ANON_KEY` in the local `.env` or Streamlit secrets, "
+        "apply the migration in `supabase/migrations/`, and enable Google, Microsoft, and GitHub "
+        "providers in Supabase Auth. Provider secrets belong in Supabase, not in this repository."
+    )
     st.stop()
 
+supabase_url, supabase_anon_key = supabase_config
+stored_auth_state = st.session_state.get("supabase_auth_state")
+if not isinstance(stored_auth_state, dict) or not stored_auth_state.get("access_token"):
+    st.subheader(f"Sign in to {APP_NAME}")
+    st.caption("Use Google, Microsoft, or GitHub. First-time sign-in creates an account.")
+    try:
+        redirect_url = _auth_redirect_url()
+    except ValueError as exc:
+        st.error(str(exc))
+        st.stop()
+    login_state = auth_widget(
+        supabase_url,
+        supabase_anon_key,
+        redirect_url,
+        mode="login",
+        oauth_code=st.query_params.get("code"),
+        oauth_error=st.query_params.get("error"),
+        key="bizinsight_login",
+    )
+    _complete_sign_in(login_state)
+    if st.query_params.get("error"):
+        st.error("The identity provider could not complete sign-in. Check its Supabase configuration.")
+    st.stop()
+
+try:
+    redirect_url = _auth_redirect_url()
+    with st.sidebar:
+        auth_update = auth_widget(
+            supabase_url,
+            supabase_anon_key,
+            redirect_url,
+            mode="logout",
+            key="bizinsight_logout",
+        )
+    if isinstance(auth_update, dict) and auth_update.get("signed_out"):
+        st.session_state.pop("supabase_auth_state", None)
+        private_prefixes = (
+            "last_query_", "query_error_", "question_input_",
+            "pending_suggested_question_", "opened_history_entry_",
+        )
+        for key in tuple(st.session_state):
+            if key.startswith(private_prefixes):
+                st.session_state.pop(key, None)
+        st.rerun()
+    if isinstance(auth_update, dict) and auth_update.get("access_token"):
+        stored_auth_state = {"access_token": str(auth_update["access_token"])}
+        st.session_state["supabase_auth_state"] = stored_auth_state
+    supabase_client, current_user = create_authenticated_client(
+        supabase_url,
+        supabase_anon_key,
+        str(stored_auth_state["access_token"]),
+    )
+except AuthenticationError as exc:
+    st.session_state.pop("supabase_auth_state", None)
+    st.warning(str(exc))
+    login_state = auth_widget(
+        supabase_url,
+        supabase_anon_key,
+        redirect_url,
+        mode="login",
+        oauth_code=st.query_params.get("code"),
+        oauth_error=st.query_params.get("error"),
+        key="bizinsight_login",
+    )
+    _complete_sign_in(login_state)
+    st.stop()
+except (CloudStoreError, ValueError) as exc:
+    logger.error("Could not verify the BizInsight user session (%s).", type(exc).__name__)
+    st.error(str(exc))
+    st.stop()
+
+user_id = str(current_user.id)
+database_path = user_cache_database_path(user_id)
 api_key = get_google_api_key()
 api_key_source = get_google_api_key_source()
+try:
+    initialize_database(database_path)
+    cloud_datasets = list_dataset_uploads(supabase_client, user_id)
+except (CloudStoreError, OSError, sqlite3.Error, ValueError) as exc:
+    logger.exception("Could not initialize the signed-in user's dataset storage.")
+    st.error(str(exc) if isinstance(exc, CloudStoreError) else "Your private dataset storage could not be opened.")
+    st.stop()
+
+dataset_by_table = {str(row["table_name"]): row for row in cloud_datasets}
+dataset_labels = {"orders": "Sample orders (synthetic)"}
+dataset_labels.update(
+    {table_name: str(row["filename"]) for table_name, row in dataset_by_table.items()}
+)
+dataset_options = ["orders", *dataset_by_table]
+selector_key = f"dataset_selector_{user_id}"
+pending_dataset = st.session_state.pop(f"pending_dataset_{user_id}", None)
+default_dataset = pending_dataset if pending_dataset in dataset_options else (
+    next(iter(dataset_by_table), "orders")
+)
+if st.session_state.get(selector_key) not in dataset_options:
+    st.session_state[selector_key] = default_dataset
+if pending_dataset in dataset_options:
+    st.session_state[selector_key] = pending_dataset
+dataset_name = st.session_state[selector_key]
+active_row = dataset_by_table.get(dataset_name)
+active_dataset_key = f"active_dataset_{user_id}"
+previous_dataset = st.session_state.get(active_dataset_key)
+if previous_dataset != dataset_name:
+    st.session_state.pop(f"last_query_{user_id}", None)
+    st.session_state.pop(f"query_error_{user_id}", None)
+    st.session_state[active_dataset_key] = dataset_name
+
 with st.sidebar:
     st.header(f"📊 {APP_NAME}")
     st.caption("Ask a question, review its SQL, and verify the results.")
+    st.caption(f"Signed in as {current_user.email or 'authenticated user'}")
     st.subheader("Data source")
-    if not datasets:
-        st.error("No usable datasets are available.")
-        st.stop()
-
-    pending_dataset = st.session_state.pop("pending_dataset", None)
-    if pending_dataset in datasets:
-        st.session_state["dataset_selector"] = pending_dataset
-    default_dataset = "orders" if "orders" in datasets else datasets[0]
-    dataset_name = st.selectbox(
+    st.selectbox(
         "Active dataset",
-        datasets,
-        index=datasets.index(default_dataset),
-        key="dataset_selector",
-        format_func=dataset_display_name,
+        dataset_options,
+        key=selector_key,
+        format_func=dataset_labels.get,
     )
-    previous_dataset = st.session_state.get("active_dataset")
-    if previous_dataset != dataset_name:
-        st.session_state.pop("last_query", None)
-        st.session_state.pop("query_error", None)
-        st.session_state["active_dataset"] = dataset_name
-    st.caption(f"Database: `{DATABASE_PATH.name}`")
+    dataset_name = st.session_state[selector_key]
+    active_row = dataset_by_table.get(dataset_name)
+    st.caption("Uploaded datasets and saved history are private to your account.")
+    page_view = st.radio(
+        "Workspace",
+        ("Explore and ask", "Question history"),
+        key=f"workspace_view_{user_id}",
+    )
 
     uploaded_file = st.file_uploader(
         "Upload a tabular dataset",
@@ -234,15 +535,37 @@ with st.sidebar:
         try:
             file_bytes = uploaded_file.getvalue()
             imported = load_tabular_data(file_bytes, uploaded_file.name, selected_sheet)
-            table_name = import_dataset(imported, uploaded_file.name, file_bytes)
-            st.session_state["pending_dataset"] = table_name
-            st.success(f"Imported {len(imported):,} rows and {len(imported.columns):,} columns.")
+            dataset_id = str(uuid.uuid4())
+            table_name = dataset_table_name_for_id(dataset_id)
+            stored_dataset = store_dataset_upload(
+                supabase_client,
+                user_id,
+                dataset_id,
+                uploaded_file.name,
+                file_bytes,
+                len(imported),
+                len(imported.columns),
+                table_name,
+                selected_sheet,
+            )
+            local_table = import_dataset(
+                imported,
+                uploaded_file.name,
+                file_bytes,
+                path=database_path,
+                dataset_id=dataset_id,
+            )
+            if local_table != stored_dataset["table_name"]:
+                raise CloudStoreError("The uploaded dataset does not match its saved table reference.")
+            st.session_state[f"cached_dataset_{user_id}_{dataset_id}"] = stored_dataset["sha256"]
+            st.session_state[f"pending_dataset_{user_id}"] = table_name
+            st.success(f"Saved {len(imported):,} rows and {len(imported.columns):,} columns to your account.")
             st.rerun()
         except ValueError as exc:
             st.error(str(exc))
-        except (OSError, sqlite3.Error):
-            logger.exception("Could not import the uploaded dataset.")
-            st.error("The dataset could not be saved to the local database.")
+        except (CloudStoreError, OSError, sqlite3.Error):
+            logger.exception("Could not securely import the signed-in user's dataset.")
+            st.error("The dataset could not be saved. Check the Supabase setup and retry.")
 
     st.subheader("AI provider status")
     selected_model = GEMINI_MODEL
@@ -292,10 +615,11 @@ with st.sidebar:
             index=configured_match,
             help="These exact model identifiers were returned by Google for this API key.",
         )
-        previous_model = st.session_state.get("selected_gemini_model")
+        model_key = f"selected_gemini_model_{user_id}"
+        previous_model = st.session_state.get(model_key)
         if previous_model != selected_model:
-            st.session_state.pop("provider_test", None)
-        st.session_state["selected_gemini_model"] = selected_model
+            st.session_state.pop(f"provider_test_{user_id}", None)
+        st.session_state[model_key] = selected_model
     else:
         st.caption(
             f"Configured model: `{GEMINI_MODEL}`. Discover available models to choose one "
@@ -304,9 +628,9 @@ with st.sidebar:
         if "gemini_text_models" in st.session_state:
             st.warning("Google returned no eligible text-generation models for this key.")
 
-    if st.button("Test Google Gemini connection", use_container_width=True):
+    if st.button("Test Google Gemini connection", use_container_width=True, key=f"test_gemini_{user_id}"):
         if not api_key:
-            st.session_state["provider_test"] = (
+            st.session_state[f"provider_test_{user_id}"] = (
                 "error",
                 "API key missing. Add GOOGLE_API_KEY to the local .env file or process environment.",
             )
@@ -314,10 +638,10 @@ with st.sidebar:
             try:
                 with st.spinner("Checking Google Gemini connectivity..."):
                     message = test_gemini_connection(api_key, selected_model)
-                st.session_state["provider_test"] = ("success", message)
+                st.session_state[f"provider_test_{user_id}"] = ("success", message)
             except LLMServiceError as exc:
-                st.session_state["provider_test"] = ("error", str(exc))
-    provider_test = st.session_state.get("provider_test")
+                st.session_state[f"provider_test_{user_id}"] = ("error", str(exc))
+    provider_test = st.session_state.get(f"provider_test_{user_id}")
     if provider_test:
         if provider_test[0] == "success":
             st.success(provider_test[1])
@@ -330,29 +654,37 @@ with st.sidebar:
         ("AI", "Demo"),
         index=("AI", "Demo").index(default_mode),
         horizontal=True,
-        key="query_mode",
+        key=f"query_mode_{user_id}",
         help="AI Mode generates schema-aware SQL with Gemini. Demo Mode uses deterministic local SQL patterns.",
     )
     if mode == "Demo":
         st.info("Demo Mode is rule-based; answers are limited to supported patterns.")
 
-if not datasets:
-    st.error("No usable datasets are available. Upload a CSV or Excel file to get started.")
+if page_view == "Question history":
+    _show_history_page(supabase_client, user_id, cloud_datasets)
     st.stop()
 
+if active_row:
+    try:
+        _ensure_dataset_cached(supabase_client, user_id, active_row, database_path)
+    except (CloudStoreError, OSError, sqlite3.Error, ValueError) as exc:
+        logger.exception("Could not load the signed-in user's selected dataset.")
+        st.error(str(exc) if isinstance(exc, CloudStoreError) else "The selected dataset could not be loaded.")
+        st.stop()
+
 try:
-    data = infer_dataset_types(load_dataset(dataset_name))
+    data = infer_dataset_types(load_dataset(dataset_name, database_path))
+    actual_schema = describe_schema(dataset_name, database_path)
     schema = {
         str(column): (
             "DATE"
             if pd.api.types.is_datetime64_any_dtype(data[column])
-            else
-            "INTEGER"
+            else "INTEGER"
             if pd.api.types.is_bool_dtype(data[column])
             or pd.api.types.is_integer_dtype(data[column])
             else "REAL"
             if pd.api.types.is_numeric_dtype(data[column])
-            else "TEXT"
+            else actual_schema.get(str(column), "TEXT")
         )
         for column in data.columns
     }
@@ -361,7 +693,7 @@ except (OSError, sqlite3.Error, ValueError):
     st.error("The selected dataset could not be read.")
     st.stop()
 
-st.subheader(dataset_display_name(dataset_name))
+st.subheader(dataset_labels.get(dataset_name, dataset_name))
 st.caption(f"{len(data):,} rows · {len(data.columns):,} columns")
 profile = build_dataset_profile(data)
 numeric_columns = list(data.select_dtypes(include="number").columns)
@@ -385,8 +717,110 @@ try:
 except (KeyError, TypeError, ValueError):
     logger.exception("Could not build the dashboard charts for the selected dataset.")
     dashboard_charts = []
+
+chart_metadata = [
+    {
+        "title": title,
+        "type": getattr(figure.data[0], "type", "unknown") if figure.data else "unknown",
+    }
+    for title, figure in dashboard_charts
+]
+insight_cache_key = f"automatic_insights_{user_id}_{dataset_name}_{selected_model}"
+saved_analysis = None
+if active_row:
+    try:
+        saved_analysis = get_dataset_analysis(
+            supabase_client,
+            user_id,
+            str(active_row["id"]),
+        )
+    except CloudStoreError as exc:
+        st.warning(str(exc))
+
+retry_insights = False
+if saved_analysis and saved_analysis.get("ai_status") == "unavailable" and api_key:
+    retry_insights = st.button(
+        "Retry Gemini insight explanations",
+        key=f"retry_insights_{dataset_name}",
+    )
+
+needs_insight_generation = (
+    saved_analysis is None if active_row else insight_cache_key not in st.session_state
+)
+if active_row and saved_analysis and saved_analysis.get("ai_status") == "not_configured" and api_key:
+    needs_insight_generation = True
+if (
+    not active_row
+    and st.session_state.get(insight_cache_key, {}).get("ai_status") == "not_configured"
+    and api_key
+):
+    needs_insight_generation = True
+if retry_insights:
+    needs_insight_generation = True
+
+if active_row and saved_analysis and not needs_insight_generation:
+    automatic_insights = {
+        "profile": saved_analysis.get("profile", {}),
+        "statistics": saved_analysis.get("statistics", {}),
+        "insights": saved_analysis.get("insights", []),
+        "ai_status": saved_analysis.get("ai_status", "not_configured"),
+        "ai_warning": None,
+    }
+elif active_row or insight_cache_key not in st.session_state or needs_insight_generation:
+    with st.spinner("Calculating dataset findings and generating optional Gemini explanations..."):
+        automatic_insights = generate_automatic_insights(data, api_key, selected_model)
+    if active_row:
+        try:
+            save_dataset_analysis(
+                supabase_client,
+                user_id,
+                str(active_row["id"]),
+                automatic_insights["profile"],
+                automatic_insights["statistics"],
+                automatic_insights["insights"],
+                chart_metadata,
+                automatic_insights["ai_status"],
+            )
+        except CloudStoreError as exc:
+            st.warning(str(exc))
+    else:
+        st.session_state[insight_cache_key] = automatic_insights
+else:
+    automatic_insights = st.session_state[insight_cache_key]
+if automatic_insights["ai_status"] == "unavailable" and not automatic_insights.get("ai_warning"):
+    automatic_insights["ai_warning"] = "Gemini was unavailable when the saved insight record was created."
+
+st.subheader("Automatic insights")
+if automatic_insights["ai_status"] == "generated":
+    st.caption("Statistics are calculated from the active dataset; Gemini provides concise explanations.")
+elif automatic_insights["ai_status"] == "unavailable":
+    st.warning(
+        "Gemini could not provide insight explanations. Verified local findings are shown instead. "
+        f"{automatic_insights.get('ai_warning') or ''}"
+    )
+else:
+    st.info("Findings are calculated locally. Configure Gemini to add AI-generated explanations.")
+insights_by_category: dict[str, list[dict]] = {}
+for insight in automatic_insights.get("insights", []):
+    insights_by_category.setdefault(str(insight["category"]), []).append(insight)
+for category, findings in insights_by_category.items():
+    st.markdown(f"**{category}**")
+    columns = st.columns(2)
+    for index, finding in enumerate(findings):
+        with columns[index % 2]:
+            with st.container(border=True):
+                st.write(finding["title"])
+                for evidence in finding.get("evidence", []):
+                    st.write(f"- {evidence}")
+                if finding.get("explanation"):
+                    st.caption(finding["explanation"])
+                if finding.get("business_significance"):
+                    st.write(finding["business_significance"])
+                if finding.get("suggested_action"):
+                    st.info(finding["suggested_action"])
+
 if dashboard_charts:
-    st.subheader("Dataset insights")
+    st.subheader("Automatic charts")
     chart_columns = st.columns(len(dashboard_charts))
     for column, (chart_title, chart) in zip(chart_columns, dashboard_charts):
         with column:
@@ -490,31 +924,35 @@ with st.sidebar:
     for index, example in enumerate(suggestions.questions):
         st.button(
             example,
-            key=f"suggested_{dataset_name}_{index}",
+            key=f"suggested_{user_id}_{dataset_name}_{index}",
             use_container_width=True,
             on_click=_queue_suggested_question,
-            args=(example,),
+            args=(example, user_id),
         )
 
 st.subheader("Ask your data")
-with st.form("question_form"):
+question_input_key = f"question_input_{user_id}"
+pending_question_key = f"pending_suggested_question_{user_id}"
+last_query_key = f"last_query_{user_id}"
+query_error_key = f"query_error_{user_id}"
+with st.form(f"question_form_{user_id}"):
     question = st.text_input(
         "Business question",
-        key="question_input",
+        key=question_input_key,
         placeholder="For example: Which department has the highest average salary?",
         max_chars=1_000,
     )
     submitted = st.form_submit_button(f"Ask {APP_NAME}", type="primary")
-pending_question = st.session_state.pop("pending_suggested_question", None)
+pending_question = st.session_state.pop(pending_question_key, None)
 if pending_question is not None:
     question = pending_question
     submitted = True
 
 if submitted:
-    st.session_state.pop("last_query", None)
-    st.session_state.pop("query_error", None)
+    st.session_state.pop(last_query_key, None)
+    st.session_state.pop(query_error_key, None)
     if not question.strip():
-        st.session_state["query_error"] = "Enter a business question first."
+        st.session_state[query_error_key] = "Enter a business question first."
     else:
         try:
             with st.spinner("Generating, validating, and executing a read-only SQL query..."):
@@ -530,8 +968,30 @@ if submitted:
                         data,
                         [str(column) for column in data.columns],
                     ),
+                    database_path=database_path,
                 )
-            st.session_state["last_query"] = {
+            history_warning = None
+            if (
+                answer.result is not None
+                and answer.result.status == "success"
+                and answer.answer
+            ):
+                try:
+                    save_question_history(
+                        supabase_client,
+                        user_id,
+                        str(active_row["id"]) if active_row else None,
+                        dataset_labels.get(dataset_name, dataset_name),
+                        question,
+                        answer.result.sql,
+                        answer.result.dataframe,
+                        answer.answer,
+                        answer.explanation,
+                        answer.generation_source,
+                    )
+                except CloudStoreError as exc:
+                    history_warning = str(exc)
+            st.session_state[last_query_key] = {
                 "dataset": dataset_name,
                 "question": question,
                 "plan": answer.plan,
@@ -544,17 +1004,18 @@ if submitted:
                 "generation_source": answer.generation_source,
                 "fallback_reason": answer.fallback_reason,
                 "analysis_warning": answer.explanation_warning,
+                "history_warning": history_warning,
             }
         except (LLMServiceError, SQLValidationError, OSError, sqlite3.Error, ValueError) as exc:
             logger.exception("Could not complete the BizInsight question-answer flow.")
-            st.session_state["query_error"] = str(exc) or (
+            st.session_state[query_error_key] = str(exc) or (
                 "The question could not be answered from the selected dataset."
             )
 
-if st.session_state.get("query_error"):
-    st.error(st.session_state["query_error"])
+if st.session_state.get(query_error_key):
+    st.error(st.session_state[query_error_key])
 
-last_query = st.session_state.get("last_query")
+last_query = st.session_state.get(last_query_key)
 if last_query and last_query.get("dataset") == dataset_name:
     plan = last_query["plan"]
     result = last_query["result"]
@@ -562,7 +1023,7 @@ if last_query and last_query.get("dataset") == dataset_name:
     st.subheader("Answer")
     st.caption(
         f"SQL generation: {last_query['generation_source']} · "
-        f"Dataset: {dataset_display_name(dataset_name)}"
+        f"Dataset: {dataset_labels.get(dataset_name, dataset_name)}"
     )
     st.markdown("**User question**")
     st.write(last_query["question"])
@@ -584,6 +1045,8 @@ if last_query and last_query.get("dataset") == dataset_name:
             f"The verified SQL result is still available, but Gemini could not provide an explanation: "
             f"{last_query['analysis_warning']}"
         )
+    if last_query.get("history_warning"):
+        st.warning(last_query["history_warning"])
     if last_query["validation_status"] == "passed":
         st.success("Query execution status: SQL validated and executed successfully.")
     elif last_query["validation_status"] == "rejected":

@@ -1,11 +1,14 @@
 import io
+import json
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
+from src.automatic_insights import calculate_local_insights, generate_automatic_insights
 from src.analysis_engine import analyze_dataset_question
 from src.data_loader import load_tabular_data
-from src.dataset_profiler import build_dataset_profile, infer_dataset_types
+from src.dataset_profiler import build_dataset_profile, infer_dataset_types, is_sensitive_column
 
 
 def test_profile_reports_types_missing_values_numeric_and_category_summary():
@@ -166,3 +169,107 @@ def test_no_numeric_columns_returns_clear_clarification():
     )
 
     assert "no numeric columns" in result.clarification.lower()
+
+
+def _telco_like_frame():
+    return pd.DataFrame(
+        {
+            "SeniorCitizen": [0, 1, 0, 1, 1],
+            "tenure": [1, 12, 24, 36, 60],
+            "TotalCharges": ["29.85", "", "350.75", "1397.3", "2500.0"],
+            "Contract": ["Month-to-month", "One year", "Month-to-month", "Two year", "Month-to-month"],
+            "PaymentMethod": [
+                "Electronic check",
+                "Mailed check",
+                "Electronic check",
+                "Credit card",
+                "Electronic check",
+            ],
+            "CustomerName": ["Ada", "Lin", "Sam", "Pat", "Jo"],
+        }
+    )
+
+
+def test_automatic_insights_are_aggregate_and_exclude_sensitive_categories(monkeypatch):
+    class FakeModels:
+        def generate_content(self, **kwargs):
+            findings = json.loads(kwargs["contents"].splitlines()[-1])
+            assert "Ada" not in kwargs["contents"]
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "insights": [
+                            {
+                                "id": item["id"],
+                                "explanation": "This summarizes a verified dataset pattern.",
+                                "business_significance": "Use the supplied evidence as context.",
+                                "suggested_action": None,
+                            }
+                            for item in findings
+                        ]
+                    }
+                )
+            )
+
+    class FakeClient:
+        models = FakeModels()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+    def fake_client(key):
+        assert key == "test-key"
+        return FakeClient()
+
+    monkeypatch.setattr("src.automatic_insights._create_gemini_client", fake_client)
+    frame = _telco_like_frame()
+    profile, findings = calculate_local_insights(frame)
+    result = generate_automatic_insights(frame, "test-key")
+
+    assert len(findings) >= 5
+    assert profile["dimensions"] == {"rows": 5, "columns": 6}
+    assert "CustomerName" not in profile["category_frequencies"]
+    assert "Ada" not in repr(findings)
+    assert "TotalCharges" in profile["numeric_summary"]
+    assert result["ai_status"] == "generated"
+    assert all(item["explanation"] for item in result["insights"])
+
+
+def test_malformed_gemini_insight_response_keeps_local_findings(monkeypatch):
+    class FakeModels:
+        def generate_content(self, **_kwargs):
+            _ = _kwargs
+            return SimpleNamespace(text="not JSON")
+
+    class FakeClient:
+        models = FakeModels()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+    def fake_client(key):
+        assert key == "test-key"
+        return FakeClient()
+
+    monkeypatch.setattr("src.automatic_insights._create_gemini_client", fake_client)
+    result = generate_automatic_insights(_telco_like_frame(), "test-key")
+
+    assert result["ai_status"] == "unavailable"
+    assert result["ai_warning"]
+    assert len(result["insights"]) >= 5
+    assert "Ada" not in repr(result["insights"])
+
+
+def test_sensitive_column_detection_handles_camel_case_names():
+    profile = build_dataset_profile(pd.DataFrame({"CustomerName": ["Ada", "Lin"]}))
+
+    assert "CustomerName" not in profile["category_frequencies"]
+    assert is_sensitive_column("CustomerName")
+    assert is_sensitive_column("APIKey")
+    assert is_sensitive_column("AccessToken")

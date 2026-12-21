@@ -13,29 +13,43 @@ MAX_NUMERIC_COLUMNS = 20
 MAX_SENSITIVE_NAME_TOKENS = {
     "account",
     "address",
+    "api",
+    "access",
+    "auth",
     "birth",
+    "client",
+    "credential",
+    "customer",
     "dob",
     "employee",
     "email",
     "first",
     "id",
     "last",
+    "key",
     "member",
     "name",
     "patient",
     "phone",
     "postal",
+    "password",
+    "refresh",
+    "secret",
     "ssn",
+    "subscriber",
     "student",
     "token",
     "user",
+    "username",
     "uuid",
     "zip",
 }
 
 
 def _normalized_tokens(column: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9]+", column.casefold()))
+    separated = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", column)
+    separated = re.sub(r"([A-Z])([A-Z][a-z])", r"\1 \2", separated)
+    return set(re.findall(r"[a-z0-9]+", separated.casefold()))
 
 
 def is_sensitive_column(column: str) -> bool:

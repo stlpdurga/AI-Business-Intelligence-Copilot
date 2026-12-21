@@ -1,7 +1,9 @@
+import hashlib
 import json
 import logging
 import re
 import sqlite3
+import uuid
 from datetime import date, datetime
 from pathlib import Path
 from typing import Callable
@@ -108,12 +110,16 @@ def import_dataset(
     filename: str,
     file_bytes: bytes,
     path: Path = DATABASE_PATH,
+    dataset_id: str | None = None,
 ) -> str:
     if frame.empty or frame.shape[1] == 0:
         raise ValueError("The uploaded dataset must contain at least one row and one column.")
     if len(frame.columns) != len(set(column.casefold() for column in frame.columns)):
         raise ValueError("Dataset column names must be unique after normalization.")
-    table_name = dataset_table_name(file_bytes, filename)
+    if dataset_id is None:
+        table_name = dataset_table_name(file_bytes, filename)
+    else:
+        table_name = dataset_table_name_for_id(dataset_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     schema = {column: _sqlite_type(frame[column]) for column in frame.columns}
     definitions = ", ".join(
@@ -138,6 +144,14 @@ def import_dataset(
             (table_name, filename),
         )
     return table_name
+
+
+def dataset_table_name_for_id(dataset_id: str) -> str:
+    try:
+        normalized_dataset_id = str(uuid.UUID(dataset_id))
+    except ValueError as exc:
+        raise ValueError("The cloud dataset identifier is invalid.") from exc
+    return f"dataset_{hashlib.sha256(normalized_dataset_id.encode()).hexdigest()[:16]}"
 
 
 def replace_uploaded_data(frame: pd.DataFrame, path: Path = DATABASE_PATH) -> int:

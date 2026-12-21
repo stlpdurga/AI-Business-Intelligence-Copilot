@@ -2,11 +2,11 @@
 
 **Ask questions. Get data-driven answers.**
 
-BizInsight is a local Streamlit application for exploring CSV and Excel datasets with profiling, plain-English questions, safe SQL execution, and schema-driven charts. It includes a synthetic orders dataset and does not require business-specific columns.
+BizInsight is an authenticated, multi-user Streamlit application for exploring CSV and Excel datasets with automatic insights, plain-English questions, safe SQL execution, and schema-driven charts. It includes a synthetic orders dataset and does not require business-specific columns.
 
 ## Business problem
 
-Business users often need simple answers from tabular data but do not know SQL. AI Mode uses Google Gemini to generate schema-bound SQL when available, validates and executes it through the read-only SQLite workflow, and explains verified results. If Gemini is unavailable or its query cannot be safely executed, BizInsight tries its local SQL rules against the same schema. Demo Mode uses those deterministic rules directly and requires no API key.
+Business users often need simple answers from tabular data but do not know SQL. AI Mode uses Google Gemini to generate schema-bound SQL when available, validates and executes it through the read-only SQLite workflow, and explains verified results. If Gemini is unavailable or its query cannot be safely executed, BizInsight tries its local SQL rules against the same schema. Demo Mode uses those deterministic rules directly and requires no Gemini API key.
 
 ## Features
 
@@ -19,6 +19,11 @@ Business users often need simple answers from tabular data but do not know SQL. 
 - A reproducible 600-row synthetic dataset, dataset-appropriate profiling, grounded summaries, and suitable Plotly charts.
 - CSV, XLSX, and XLS import with file-size, row-count, readability, and usable-table checks. Duplicate/blank headers are normalized, missing values are retained, and each upload is isolated in its own SQLite table.
 - Dataset-specific profile, preview, missing-value and duplicate-row statistics, descriptive numeric statistics, and generated suggested questions.
+- Automatically computes statistical, data-quality, outlier, category, trend, and correlation findings; Gemini adds concise explanations based on Python-calculated aggregate evidence only.
+- Google, Microsoft, and GitHub sign-in through Supabase Auth. First-time provider sign-in creates an account.
+- Private Supabase Storage for uploaded source files and owner-scoped Postgres records for profiles, statistics, generated insights, chart metadata, and successful question-answer history.
+- User-specific Row Level Security policies, an authenticated private storage bucket, and a per-user local SQLite execution cache. One user's rows and files cannot be queried by another authenticated user.
+- Searchable and filterable question history with saved-answer reopening, per-record deletion, and a confirmation-gated clear-all action.
 - Generates up to 20 relevant suggested questions from the active dataset's inferred types, columns, and observed categorical values. Every suggestion is checked against local SQL rules and schema validation before display, so questions shown in AI Mode remain answerable if Gemini is unavailable; the list refreshes when the active dataset or mode changes.
 - Schema-driven charts include date trends, category counts, numeric distributions, numeric relationships, and correlations where the data supports them.
 - AI Mode and Demo Mode both show dataset-specific questions; clicking a suggestion submits it through that mode's query workflow.
@@ -28,14 +33,16 @@ Business users often need simple answers from tabular data but do not know SQL. 
 
 ```mermaid
 flowchart LR
-    User[Business user] --> UI[Streamlit app]
+    User[Business user] --> Auth[Supabase Auth<br/>Google, Microsoft, GitHub]
+    Auth --> UI[Streamlit app]
+    UI -->|user JWT + RLS| Cloud[(Supabase Postgres<br/>private Storage)]
     UI --> Provider{Query mode}
     Provider -->|Demo| Rules[Deterministic query rules]
     Provider -->|AI| GeminiSQL[Gemini SQL generation]
     GeminiSQL --> Validator[SQLGlot validation against active schema]
     Rules --> Validator
     Validator --> Executor[Read-only SQLite executor]
-    DB[(SQLite active dataset)] --> Executor
+    DB[(Per-user SQLite cache)] --> Executor
     Executor --> ActualRows[Actual rows]
     ActualRows --> Analytics[Grounded insight + chart]
     ActualRows --> LLM[Gemini explanation<br/>bounded verified results]
@@ -45,7 +52,7 @@ flowchart LR
 
 ## Technology
 
-Python 3.11+, Streamlit, SQLite, pandas, Plotly, SQLGlot, Google Gen AI Python SDK, python-dotenv, Excel readers, and pytest.
+Python 3.11+, Streamlit, Supabase Auth/Postgres/Storage, SQLite, pandas, Plotly, SQLGlot, Google Gen AI Python SDK, Node.js (for rebuilding the OAuth component), python-dotenv, Excel readers, and pytest.
 
 ## Project structure
 
@@ -64,6 +71,9 @@ src/
   analysis_engine.py
   question_generator.py
   database.py
+  cloud_store.py
+  automatic_insights.py
+  auth_component/
   llm_service.py
   query_executor.py
   schema_inspector.py
@@ -71,6 +81,7 @@ src/
 tests/
 scripts/
 data/                 # Reserved for optional local data files
+supabase/migrations/
 ```
 
 ## Windows setup (PowerShell)
@@ -101,13 +112,16 @@ data/                 # Reserved for optional local data files
    python .\scripts\validate_environment.py
    ```
 
-5. Initialize the database (safe to rerun; existing tables are not dropped):
+5. Build the bundled sign-in component when changing its frontend code (the generated build is committed for deployment):
 
    ```powershell
-   python -m scripts.create_sample_data
+   Set-Location .\src\auth_component\frontend
+   npm install
+   npm run build
+   Set-Location ..\..\..
    ```
 
-6. Start the app:
+6. Configure Supabase as described below, then start the app:
 
    ```powershell
    streamlit run .\app.py
@@ -119,7 +133,7 @@ data/                 # Reserved for optional local data files
    python -m pytest
    ```
 
-If local execution is blocked by an application-control policy or a native DLL failure, use an administrator-approved Python environment or a supported managed development environment. Do not disable security controls or download replacement DLLs from unofficial sources.
+On first sign-in, BizInsight creates a per-user SQLite cache under `~/.bizinsight/user-cache/`; it does not overwrite the existing project-root database. If local execution is blocked by an application-control policy or a native DLL failure, use an administrator-approved Python environment or a supported managed development environment. Do not disable security controls or download replacement DLLs from unofficial sources.
 
 ### Native DLL / Application Control troubleshooting
 
@@ -137,13 +151,34 @@ Edit `.env` locally and set `GOOGLE_API_KEY` to your Google AI Studio API key. N
 
 The app loads `.env` from the project root with `python-dotenv`; a process-level `GOOGLE_API_KEY` takes precedence, and Streamlit secrets are a fallback. The sidebar identifies the key source without displaying the credential. `GEMINI_MODEL` is the initial configured model; it is not assumed to be available. `BI_GEMINI_TIMEOUT_SECONDS` optionally sets the Gemini request timeout (1-120 seconds; default 30). Automatic SDK retries are limited to transient timeout/server errors; authentication, model, quota, and rate-limit failures are not repeatedly retried. Use **Discover available Gemini text models** to query `client.models.list()` and show only returned identifiers advertising `generateContent` that are not image-, audio-, embedding-, or other non-text-specific models. The selector retains the exact identifier returned by Google. **Test Google Gemini connection** performs a real text-generation request using the selected model and reports success only if Gemini returns text. It distinguishes invalid credentials, unavailable models, quota/rate limits, and network failures without displaying provider response details or the key. Restart Streamlit after changing `.env` or process environment variables. Keep `.env` out of source control; `.gitignore` excludes it. `.env.example` contains placeholders only.
 
+## Supabase Auth and hosted persistence
+
+Supabase configuration is required; the app fails closed and does not show uploaded data until it can verify a user session. Set up a Supabase project and:
+
+1. Apply `supabase/migrations/20261221000000_bizinsight_user_data.sql` in the Supabase SQL Editor. It creates the owner-scoped tables, enables RLS, grants only authenticated-user operations, and creates the private `bizinsight-datasets` bucket with upload-size and MIME-type limits.
+2. In **Authentication → Providers**, enable Google, Azure (Microsoft), and GitHub. Put each provider's client ID and secret in the corresponding Supabase provider settings, never in BizInsight or source control. Configure each identity provider's OAuth callback URL as shown in Supabase; it has the form `https://<project-ref>.supabase.co/auth/v1/callback`.
+3. In **Authentication → URL Configuration**, set the Site URL to your deployed Streamlit app and add the exact app URL to Redirect URLs. For local development, also allow `http://localhost:8501/`. If needed, set `SUPABASE_AUTH_REDIRECT_URL` to an allowed full app URL.
+4. Configure the Supabase project URL and **anon/publishable** key in local `.env` or Streamlit secrets:
+
+   ```toml
+   SUPABASE_URL = "https://<project-ref>.supabase.co"
+   SUPABASE_ANON_KEY = "<publishable-or-anon-key>"
+   GOOGLE_API_KEY = "<your-existing-Gemini-key>"
+   ```
+
+   The anon/publishable key is intended for browser applications; the migration's RLS policies enforce user ownership. Never put a Supabase service-role key in the app, `.env.example`, or Streamlit secrets.
+
+Uploaded files are stored in the private Supabase bucket under the authenticated user's UUID. Profiles, calculated statistics, insight narratives, chart metadata, and successful question answers are stored in owner-scoped Postgres rows. The app uses the user's access token for PostgREST and Storage requests so RLS remains active. A local cache is isolated by a one-way hash of the authenticated UUID. Question history can be searched, filtered, reopened, deleted individually, or cleared after explicit confirmation. No existing project-root SQLite database is migrated, deleted, or overwritten.
+
+Google, Microsoft, and GitHub OAuth callbacks and Supabase RLS require a configured Supabase project and provider credentials. Without those credentials, the integration can be tested locally only up to the fail-closed setup screen; do not treat provider authentication or hosted storage as verified.
+
 The dashboard theme uses the reference palette (`#91B6F8`, `#B0D0F8`, `#C5E1FA`, `#B59BE4`, `#A386D9`, `#9270D2`), with white card surfaces and dark navy text.
 
 The maximum query result size defaults to 1,000 rows and can be changed with `BI_MAX_RESULT_ROWS` (valid range: 1-10,000).
 
-The app uses Google Gemini. Configure a Google AI Studio API key; credentials for other providers will not authenticate.
+The app uses Google Gemini as its primary AI engine for SQL generation, result explanations, and automatic insight narratives. OAuth identity providers are separate from the AI provider.
 
-AI Mode asks Gemini to generate one read-only SQL query using the active table schema and a bounded set of observed category values. BizInsight validates the generated SQL, executes it against the local database, and displays the actual results. Gemini receives a bounded profile and query results for its optional explanation; the full uploaded dataset is not sent. Sensitive-name result columns are excluded where possible. Use caution with sensitive or regulated datasets, since schema, observed category labels, and bounded result data may be transmitted to Google.
+AI Mode asks Gemini to generate one read-only SQL query using the active table schema and a bounded set of observed category values. BizInsight validates the generated SQL, executes it against the per-user SQLite cache, and displays the actual results. Gemini receives a bounded profile and query result rows for its optional explanation; the full uploaded dataset is not sent. Automatic insights are computed locally first; Gemini receives aggregate findings rather than raw sample rows. Sensitive-name result columns are excluded where possible. Use caution with sensitive or regulated datasets, since schema, observed category labels, bounded result data, and aggregate findings may be transmitted to Google.
 
 ## Sample questions
 
@@ -164,14 +199,15 @@ Demo Mode is rule-based and intentionally limited to supported patterns. Suggest
 
 ## Supported datasets
 
-Upload CSV, XLSX, or XLS from the sidebar. Excel imports include a worksheet selector. Files are limited to 20 MB and 100,000 rows; XLSX and XLS support requires `openpyxl` and `xlrd`, installed through `requirements.txt`. No business-specific columns are required. Duplicate headers are made unique, blank headers get generated names, and missing values are reported rather than rejected. Uploaded data is stored in a dataset-specific local SQLite table; choose the active dataset in the sidebar. Raw sample rows are not sent to Gemini for SQL generation; the question, table and column schema, types, and bounded category labels may be sent. The optional explanation request may send a bounded profile and verified query results.
+Upload CSV, XLSX, or XLS from the sidebar. Excel imports include a worksheet selector. Files are limited to 20 MB and 100,000 rows; XLSX and XLS support requires `openpyxl` and `xlrd`, installed through `requirements.txt`. No business-specific columns are required. Duplicate headers are made unique, blank headers get generated names, and missing values are reported rather than rejected. Source files are stored in the user's private Supabase bucket and locally cached in a user-isolated SQLite file for query execution. Raw sample rows are not sent to Gemini for SQL generation; the question, table and column schema, types, and bounded category labels may be sent. The optional explanation request may send a bounded profile and verified query results.
 
 ## Security and data handling
 
 - Generated SQL is parsed, restricted to a single SELECT/UNION query, checked against the active dataset's table and columns, limited, and executed on a read-only SQLite connection with an authorizer and execution budget.
 - Mutating statements, system/other tables, recursive CTEs, and known dangerous SQLite functions are rejected.
-- Gemini receives schema and bounded observed category labels for AI SQL generation. The explanation step may receive query result rows, with sensitive-name columns filtered where possible. Do not upload data you are not authorized to process or share.
-- This is a local portfolio demonstration, not a hardened multi-user or production data service. Always review generated SQL before relying on outputs.
+- All user data tables and private Storage objects use owner-based RLS policies; dataset/analysis/history relationships enforce matching owners.
+- Gemini receives schema and bounded observed category labels for AI SQL generation. The explanation step may receive query result rows, with sensitive-name columns filtered where possible. Automatic insight narratives receive Python-calculated aggregate findings, not raw records. Do not upload data you are not authorized to store or process.
+- The app requires configured Supabase project and provider settings for authentication. Review OAuth provider configuration, RLS policies, and Supabase retention settings before production use.
 
 ## Screenshots
 
@@ -183,8 +219,8 @@ Add genuine screenshots captured from a running local instance here. Do not use 
 - The AI provider is optional and requires the user's own API key and network access.
 - Gemini explanations depend on the configured model, account quota, and network access. AI Mode still shows the verified local result if explanation is unavailable; the app reports a connection test as successful only after a real text-generation response.
 - Uploads are limited to 20 MB and 100,000 rows. CSV, XLSX, and XLS are implemented; other formats are not supported.
-- A production version would need a stronger deployment threat model, persistent storage, and provider-specific monitoring.
+- Live OAuth, provider credentials, hosted database migrations, and Streamlit deployment cannot be verified without access to the user's Supabase and hosting configuration.
 
 ## Manager summary
 
-This application lets a user profile a tabular dataset, ask a supported question, and inspect validated SQL, actual query results, and suitable charts. AI Mode uses Gemini for schema-aware SQL generation and grounded explanations; Demo Mode is deterministic and offline. The built-in records are synthetic training data, not company results.
+This application lets an authenticated user profile a tabular dataset, ask a supported question, and inspect validated SQL, actual query results, automatic findings, and suitable charts. AI Mode uses Gemini for schema-aware SQL generation and grounded explanations; Demo Mode is deterministic and does not require a Gemini key. The built-in records are synthetic training data, not company results.

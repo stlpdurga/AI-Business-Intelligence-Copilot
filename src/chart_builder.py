@@ -141,7 +141,7 @@ def build_dashboard_charts(frame: pd.DataFrame) -> list[tuple[str, object]]:
                     ),
                 )
             )
-    if len(numeric) >= 3:
+    if len(numeric) >= 2:
         correlation = data[numeric[:10]].corr(numeric_only=True)
         heatmap = go.Figure(
             data=go.Heatmap(

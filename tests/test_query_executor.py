@@ -1,7 +1,13 @@
 import pytest
 import pandas as pd
 
-from src.database import import_dataset, initialize_database, load_dataset
+from src.database import (
+    dataset_table_name_for_id,
+    import_dataset,
+    initialize_database,
+    load_dataset,
+)
+from src.data_loader import load_tabular_data
 from src.query_executor import execute_query
 from src.sql_validator import SQLValidationError
 
@@ -72,6 +78,31 @@ def test_executes_dynamic_schema_with_quoted_punctuation_columns(tmp_path):
     assert result.status == "success"
     assert result.dataframe.iloc[0]["Department Name"] == "IT"
     assert result.dataframe.iloc[0]["average_salary"] == 70_000
+
+
+def test_user_scoped_dataset_id_creates_queryable_table_and_ignores_blank_charges(tmp_path):
+    path = tmp_path / "user-cache.db"
+    initialize_database(path)
+    dataset_id = "44e96442-8a5e-46ae-a44d-f4e088918e90"
+    file_bytes = b"Total Charges,Contract\n29.85,Month-to-month\n,One year\n350.75,Two year\n"
+    frame = load_tabular_data(file_bytes, "telco.csv")
+
+    table = import_dataset(
+        frame,
+        "telco.csv",
+        file_bytes,
+        path=path,
+        dataset_id=dataset_id,
+    )
+    result = execute_query(
+        f'SELECT AVG(CAST("Total Charges" AS REAL)) AS average_charges FROM "{table}"',
+        table,
+        path,
+    )
+
+    assert table == dataset_table_name_for_id(dataset_id)
+    assert result.status == "success"
+    assert result.dataframe.iloc[0]["average_charges"] == pytest.approx((29.85 + 350.75) / 2)
 
 
 def test_dynamic_dataset_rejects_injection_and_unrelated_tables(tmp_path):
