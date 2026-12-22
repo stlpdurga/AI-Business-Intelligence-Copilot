@@ -15,7 +15,7 @@ from config import (
 from src.analytics import summarize_results
 from src.automatic_insights import generate_automatic_insights
 from src.chart_builder import build_chart, build_dashboard_charts
-from src.data_loader import excel_sheet_names, load_tabular_data
+from src.data_loader import dataset_fingerprint, excel_sheet_names, load_tabular_data
 from src.database import (
     dataset_display_name,
     describe_schema,
@@ -66,6 +66,14 @@ def _categorical_values(
         if all(len(value) <= 80 for value in values):
             values_by_column[column] = values
     return values_by_column
+
+
+def _automatic_insights_cache_key(
+    session_id: str,
+    fingerprint: str,
+    model: str,
+) -> str:
+    return f"automatic_insights_{session_id}_{fingerprint}_{model}"
 
 
 def _queue_suggested_question(question: str, session_id: str) -> None:
@@ -374,7 +382,36 @@ with st.sidebar:
                 uploaded_file.name,
                 file_bytes,
                 path=database_path,
+                sheet_name=selected_sheet,
             )
+            fingerprints = st.session_state.setdefault(
+                f"dataset_fingerprints_{session_id}",
+                {},
+            )
+            fingerprint = dataset_fingerprint(
+                file_bytes,
+                uploaded_file.name,
+                selected_sheet,
+            )
+            fingerprints[table_name] = fingerprint
+            upload_model = st.session_state.get(
+                f"selected_gemini_model_{session_id}",
+                GEMINI_MODEL,
+            )
+            upload_cache_key = _automatic_insights_cache_key(
+                session_id,
+                fingerprint,
+                upload_model,
+            )
+            if upload_cache_key not in st.session_state:
+                with st.spinner(
+                    "Calculating dataset findings and generating optional Gemini explanations..."
+                ):
+                    st.session_state[upload_cache_key] = generate_automatic_insights(
+                        imported,
+                        api_key,
+                        upload_model,
+                    )
             st.session_state[f"pending_dataset_{session_id}"] = table_name
             st.success(
                 f"Imported {len(imported):,} rows and {len(imported.columns):,} columns "
@@ -530,7 +567,15 @@ except (KeyError, TypeError, ValueError):
     logger.exception("Could not build the dashboard charts for the selected dataset.")
     dashboard_charts = []
 
-insight_cache_key = f"automatic_insights_{session_id}_{dataset_name}_{selected_model}"
+fingerprints = st.session_state.setdefault(f"dataset_fingerprints_{session_id}", {})
+active_fingerprint = fingerprints.get(dataset_name)
+if not active_fingerprint:
+    active_fingerprint = dataset_fingerprint(b"", dataset_name)
+insight_cache_key = _automatic_insights_cache_key(
+    session_id,
+    active_fingerprint,
+    selected_model,
+)
 
 retry_insights = False
 cached_insights = st.session_state.get(insight_cache_key)

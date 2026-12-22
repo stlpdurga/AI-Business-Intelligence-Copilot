@@ -1,7 +1,6 @@
 import csv
 import hashlib
 import io
-import re
 import zipfile
 from datetime import date
 
@@ -162,8 +161,22 @@ def validate_csv(file_bytes: bytes) -> pd.DataFrame:
     return load_tabular_data(file_bytes, "upload.csv")
 
 
-def dataset_table_name(file_bytes: bytes, filename: str) -> str:
-    digest = hashlib.sha256(filename.encode("utf-8") + b"\0" + file_bytes).hexdigest()[:16]
+def dataset_fingerprint(file_bytes: bytes, filename: str, sheet_name: str | None = None) -> str:
+    digest = hashlib.sha256()
+    digest.update(filename.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update((sheet_name or "").encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(file_bytes)
+    return digest.hexdigest()
+
+
+def dataset_table_name(
+    file_bytes: bytes,
+    filename: str,
+    sheet_name: str | None = None,
+) -> str:
+    digest = dataset_fingerprint(file_bytes, filename, sheet_name)[:16]
     return f"dataset_{digest}"
 
 

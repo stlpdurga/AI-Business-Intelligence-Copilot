@@ -19,10 +19,23 @@ def test_session_database_paths_are_isolated_and_temporary():
 
 def test_suggested_question_submits_without_sign_in(monkeypatch):
     import config
+    import src.automatic_insights as automatic_insights_module
     from streamlit.testing.v1 import AppTest
 
     monkeypatch.setattr(config, "get_google_api_key", lambda: None)
     monkeypatch.setattr(config, "get_google_api_key_source", lambda: "not configured")
+    generate_calls = []
+    generate = automatic_insights_module.generate_automatic_insights
+
+    def track_generation(frame, api_key, model):
+        generate_calls.append((len(frame), api_key, model))
+        return generate(frame, api_key, model)
+
+    monkeypatch.setattr(
+        automatic_insights_module,
+        "generate_automatic_insights",
+        track_generation,
+    )
     app_path = Path(__file__).resolve().parents[1] / "app.py"
     app = AppTest.from_file(app_path, default_timeout=30).run()
     workspace = app.session_state["_bizinsight_session_workspace"]
@@ -43,6 +56,8 @@ def test_suggested_question_submits_without_sign_in(monkeypatch):
         )
         assert not app.exception
         assert app.title[0].value == "BizInsight"
+        assert any(element.value == "Automatic insights" for element in app.subheader)
+        assert len(generate_calls) == 1
         assert "Secure sign-in setup required" not in visible_text
         assert "limited to this browser session" in visible_text
 
@@ -53,7 +68,9 @@ def test_suggested_question_submits_without_sign_in(monkeypatch):
         suggested_button.click().run()
 
         assert not app.exception
+        assert len(generate_calls) == 1
         assert any(element.value == "Answer" for element in app.subheader)
+        assert any(element.value == "Automatic insights" for element in app.subheader)
         question_input = next(
             element for element in app.text_input if element.label == "Business question"
         )

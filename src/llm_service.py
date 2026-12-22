@@ -238,12 +238,12 @@ def _raise_provider_error(exc: Exception) -> None:
             )
         else:
             message = "Google Gemini could not complete the request. Check provider settings and try again."
-    elif isinstance(exc, httpx.TimeoutException):
-        logger.warning("Gemini request timed out (%s).", type(exc).__name__)
-        message = "Google Gemini did not respond before the timeout. Try again or use Demo Mode."
-    elif isinstance(exc, httpx.NetworkError):
-        logger.warning("Gemini network request failed (%s).", type(exc).__name__)
-        message = "Could not connect to Google Gemini. Check network access or use Demo Mode."
+    elif isinstance(exc, httpx.TransportError):
+        logger.warning("Gemini transport request failed (%s).", type(exc).__name__)
+        if isinstance(exc, httpx.TimeoutException):
+            message = "Google Gemini did not respond before the timeout. Try again or use Demo Mode."
+        else:
+            message = "Could not connect to Google Gemini. Check network access or use Demo Mode."
     else:
         message = "Google Gemini could not complete the request. Check provider settings and try again."
     raise LLMServiceError(message) from exc

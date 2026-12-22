@@ -10,7 +10,7 @@ from src.database import (
     load_dataset,
     replace_uploaded_data,
 )
-from src.data_loader import generate_sample_data
+from src.data_loader import dataset_fingerprint, generate_sample_data
 
 
 def test_initializes_reproducible_sample_data(tmp_path):
@@ -73,6 +73,60 @@ def test_imports_and_isolates_multiple_non_sales_datasets(tmp_path):
     assert dataset_display_name(employee_table, path) == "employees.csv"
     assert load_dataset(employee_table, path).equals(employees)
     assert load_dataset(inventory_table, path).equals(inventory)
+
+
+def test_excel_worksheets_have_distinct_dataset_identities(tmp_path):
+    import io
+
+    from src.data_loader import load_tabular_data
+
+    workbook = io.BytesIO()
+    with pd.ExcelWriter(workbook, engine="openpyxl") as writer:
+        pd.DataFrame({"Department": ["Sales"], "Score": [82]}).to_excel(
+            writer,
+            index=False,
+            sheet_name="Sales",
+        )
+        pd.DataFrame({"Department": ["Engineering"], "Score": [96]}).to_excel(
+            writer,
+            index=False,
+            sheet_name="Engineering",
+        )
+    file_bytes = workbook.getvalue()
+    path = tmp_path / "business.db"
+    initialize_database(path)
+
+    sales = load_tabular_data(file_bytes, "teams.xlsx", "Sales")
+    engineering = load_tabular_data(file_bytes, "teams.xlsx", "Engineering")
+    sales_table = import_dataset(
+        sales,
+        "teams.xlsx",
+        file_bytes,
+        path,
+        sheet_name="Sales",
+    )
+    engineering_table = import_dataset(
+        engineering,
+        "teams.xlsx",
+        file_bytes,
+        path,
+        sheet_name="Engineering",
+    )
+
+    assert sales_table != engineering_table
+    assert dataset_fingerprint(file_bytes, "teams.xlsx", "Sales") != dataset_fingerprint(
+        file_bytes,
+        "teams.xlsx",
+        "Engineering",
+    )
+    pd.testing.assert_frame_equal(load_dataset(sales_table, path), sales, check_dtype=False)
+    pd.testing.assert_frame_equal(
+        load_dataset(engineering_table, path),
+        engineering,
+        check_dtype=False,
+    )
+    assert dataset_display_name(sales_table, path) == "teams.xlsx (sheet: Sales)"
+    assert dataset_display_name(engineering_table, path) == "teams.xlsx (sheet: Engineering)"
 
 
 def test_legacy_uploaded_orders_import_remains_available(tmp_path):

@@ -112,13 +112,14 @@ def import_dataset(
     file_bytes: bytes,
     path: Path = DATABASE_PATH,
     dataset_id: str | None = None,
+    sheet_name: str | None = None,
 ) -> str:
     if frame.empty or frame.shape[1] == 0:
         raise ValueError("The uploaded dataset must contain at least one row and one column.")
     if len(frame.columns) != len(set(column.casefold() for column in frame.columns)):
         raise ValueError("Dataset column names must be unique after normalization.")
     if dataset_id is None:
-        table_name = dataset_table_name(file_bytes, filename)
+        table_name = dataset_table_name(file_bytes, filename, sheet_name)
     else:
         table_name = dataset_table_name_for_id(dataset_id)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -142,7 +143,10 @@ def import_dataset(
         conn.execute(
             f"INSERT OR REPLACE INTO {_quote_identifier(DATASET_REGISTRY)} "
             "(table_name, display_name) VALUES (?, ?)",
-            (table_name, filename),
+            (
+                table_name,
+                f"{filename} (sheet: {sheet_name})" if sheet_name else filename,
+            ),
         )
     return table_name
 

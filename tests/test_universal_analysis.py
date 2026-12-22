@@ -196,18 +196,22 @@ def test_automatic_insights_are_aggregate_and_exclude_sensitive_categories(monke
             findings = json.loads(kwargs["contents"].splitlines()[-1])
             assert "Ada" not in kwargs["contents"]
             return SimpleNamespace(
-                text=json.dumps(
-                    {
-                        "insights": [
-                            {
-                                "id": item["id"],
-                                "explanation": "This summarizes a verified dataset pattern.",
-                                "business_significance": "Use the supplied evidence as context.",
-                                "suggested_action": None,
-                            }
-                            for item in findings
-                        ]
-                    }
+                text=(
+                    "Here are the verified explanations:\n```json\n"
+                    + json.dumps(
+                        {
+                            "insights": [
+                                {
+                                    "id": item["id"],
+                                    "explanation": "This summarizes a verified dataset pattern.",
+                                    "business_significance": "Use the supplied evidence as context.",
+                                    "suggested_action": None,
+                                }
+                                for item in findings
+                            ]
+                        }
+                    )
+                    + "\n```\n"
                 )
             )
 
@@ -264,6 +268,78 @@ def test_malformed_gemini_insight_response_keeps_local_findings(monkeypatch):
     assert result["ai_warning"]
     assert len(result["insights"]) >= 5
     assert "Ada" not in repr(result["insights"])
+
+
+def test_gemini_unexpected_response_shape_keeps_local_findings(monkeypatch):
+    class FakeModels:
+        def generate_content(self, **_kwargs):
+            _ = _kwargs
+            return SimpleNamespace(unexpected="response")
+
+    class FakeClient:
+        models = FakeModels()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+    monkeypatch.setattr("src.automatic_insights._create_gemini_client", lambda _key: FakeClient())
+    result = generate_automatic_insights(_telco_like_frame(), "test-key")
+
+    assert result["ai_status"] == "unavailable"
+    assert result["ai_warning"] == "Gemini returned no business-insight explanations."
+    assert len(result["insights"]) >= 5
+    assert result["insights"][0]["evidence"][0] == "5 rows and 6 columns"
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        pd.DataFrame(
+            {
+                "tenure_months": [1, 12, 24, 36, 60],
+                "monthly_charges": [20, 35, 45, 70, 90],
+                "contract_type": ["monthly", "annual", "monthly", "two_year", "annual"],
+                "churn_status": ["yes", "no", "yes", "no", "no"],
+            }
+        ),
+        pd.DataFrame(
+            {
+                "sale_day": ["2025-01-01", "2025-02-01", "2025-03-01", "2025-04-01"],
+                "units_sold": [3, 5, 2, 8],
+                "unit_price": [10, 12, 9, 15],
+                "product_group": ["A", "B", "A", "C"],
+            }
+        ),
+        pd.DataFrame(
+            {
+                "team": ["HR", "IT", "HR", "Sales"],
+                "years_at_company": [1, 5, 8, 3],
+                "performance_rating": [3, 4, 5, 3],
+            }
+        ),
+        pd.DataFrame(
+            {
+                "period": ["2025-01-01", "2025-02-01", "2025-03-01"],
+                "assets_total": [100, 120, 115],
+                "liabilities_total": [50, 55, 60],
+                "net_change": [10, 15, -3],
+            }
+        ),
+        pd.DataFrame({"amount": [10, None, "invalid", 40], "group": ["A", "", "B", "A"]}),
+        pd.DataFrame({"measure_a": [1, 2, 3, 4], "measure_b": [4, 5, 7, 8]}),
+        pd.DataFrame({"team": ["HR", "Sales", "IT", "HR"], "status": ["open", "closed", "open", "open"]}),
+        pd.DataFrame({"Metric $": [1, 2, 3], "Question?": ["yes", "no", "yes"]}),
+    ],
+)
+def test_local_insights_cover_different_dataset_shapes(frame):
+    profile, insights = calculate_local_insights(frame)
+
+    assert profile["dimensions"] == {"rows": len(frame), "columns": len(frame.columns)}
+    assert len(insights) >= 5
+    assert all(item["title"] and item["category"] and item["evidence"] for item in insights)
 
 
 def test_sensitive_column_detection_handles_camel_case_names():

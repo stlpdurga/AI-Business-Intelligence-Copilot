@@ -20,6 +20,7 @@ Business users often need simple answers from tabular data but do not know SQL. 
 - CSV, XLSX, and XLS import with file-size, row-count, readability, and usable-table checks. Duplicate/blank headers are normalized, missing values are retained, and each upload is isolated in its own SQLite table.
 - Dataset-specific profile, preview, missing-value and duplicate-row statistics, descriptive numeric statistics, and generated suggested questions.
 - Automatically computes statistical, data-quality, outlier, category, trend, and correlation findings; Gemini adds concise explanations based on Python-calculated aggregate evidence only.
+- Automatic-insight caching uses a full upload fingerprint that includes the selected Excel worksheet, so changed datasets and different worksheets are analyzed independently without repeating Gemini calls on ordinary reruns.
 - Per-session temporary SQLite workspaces for uploaded datasets, isolated between active Streamlit sessions.
 - Searchable and filterable question history with saved-answer reopening, per-record deletion, and a confirmation-gated clear-all action; the history ends with the session.
 - Generates up to 20 relevant suggested questions from the active dataset's inferred types, columns, and observed categorical values. Every suggestion is checked against local SQL rules and schema validation before display, so questions shown in AI Mode remain answerable if Gemini is unavailable; the list refreshes when the active dataset or mode changes.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from typing import Any
 
 import pandas as pd
@@ -20,6 +21,35 @@ logger = logging.getLogger(__name__)
 MAX_INSIGHTS = 35
 MAX_NUMERIC_INSIGHT_COLUMNS = 8
 MAX_CATEGORICAL_INSIGHT_COLUMNS = 8
+
+
+def _parse_insight_response(content: str) -> dict[str, Any]:
+    text = content.strip().lstrip("\ufeff")
+    candidates = [text]
+    candidates.extend(
+        match.group(1).strip()
+        for match in re.finditer(
+            r"```(?:json)?\s*(.*?)```",
+            text,
+            re.DOTALL | re.IGNORECASE,
+        )
+    )
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        try:
+            payload = json.loads(candidate)
+        except (json.JSONDecodeError, TypeError):
+            payload = None
+        if isinstance(payload, dict) and "insights" in payload:
+            return payload
+        for match in re.finditer(r"\{", candidate):
+            try:
+                payload, _ = decoder.raw_decode(candidate[match.start():])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict) and "insights" in payload:
+                return payload
+    raise LLMServiceError("Gemini returned malformed business-insight JSON.")
 
 
 def _insight(
@@ -343,16 +373,13 @@ def _generate_narratives(
                     response_mime_type="application/json",
                 ),
             )
-    except (APIError, httpx.TimeoutException, httpx.NetworkError) as exc:
+    except (APIError, httpx.TransportError) as exc:
         _raise_provider_error(exc)
 
-    content = response.text
+    content = getattr(response, "text", None)
     if not isinstance(content, str) or not content.strip():
         raise LLMServiceError("Gemini returned no business-insight explanations.")
-    try:
-        payload = json.loads(content)
-    except json.JSONDecodeError as exc:
-        raise LLMServiceError("Gemini returned malformed business-insight JSON.") from exc
+    payload = _parse_insight_response(content)
     if not isinstance(payload, dict) or not isinstance(payload.get("insights"), list):
         raise LLMServiceError("Gemini did not return the expected business-insight structure.")
 
@@ -369,7 +396,9 @@ def _generate_narratives(
             insight_id not in expected_ids
             or insight_id in narratives
             or not isinstance(explanation, str)
+            or not explanation.strip()
             or not isinstance(significance, str)
+            or not significance.strip()
             or (action is not None and not isinstance(action, str))
         ):
             raise LLMServiceError("Gemini returned an invalid business-insight explanation.")
