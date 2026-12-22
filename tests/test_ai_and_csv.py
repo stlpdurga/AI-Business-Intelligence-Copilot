@@ -14,6 +14,7 @@ from config import (
 from src.data_loader import (
     ORDERS_COLUMNS,
     generate_sample_data,
+    load_tabular_file,
     load_tabular_data,
     validate_csv,
 )
@@ -837,7 +838,7 @@ def test_loads_selected_excel_worksheet():
             writer, index=False, sheet_name="Other"
         )
 
-    frame = load_tabular_data(buffer.getvalue(), "students.xlsx", "Other")
+    frame = load_tabular_file(buffer.getvalue(), "students.xlsx", "Other")
 
     assert frame.iloc[0]["student"] == "B"
     assert frame.iloc[0]["score"] == 90

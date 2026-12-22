@@ -142,6 +142,14 @@ def load_tabular_data(
     return infer_dataset_types(frame).reset_index(drop=True)
 
 
+def load_tabular_file(
+    file_bytes: bytes,
+    filename: str,
+    sheet_name: str | int | None = None,
+) -> pd.DataFrame:
+    return load_tabular_data(file_bytes, filename, sheet_name)
+
+
 def _read_csv_with_encoding_fallback(file_bytes: bytes) -> pd.DataFrame:
     decode_errors = []
     for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
